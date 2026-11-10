@@ -9,15 +9,18 @@ This script is that lever, so the pause does not depend on anyone remembering it
     python scripts/idle_guard.py probe             # what is running on it right now
     python scripts/idle_guard.py pause             # park it (idempotent)
     python scripts/idle_guard.py ensure            # resume if parked; prints the machine_id
-    python scripts/idle_guard.py guard -- <cmd>    # ensure -> run -> always pause
+    python scripts/idle_guard.py exec "<cmd>"      # ensure -> one shell command -> always pause
+    python scripts/idle_guard.py guard -- <cmd>    # ensure -> local command -> always pause
     python scripts/idle_guard.py gate 03           # ensure -> remote gate 03 -> always pause
     python scripts/idle_guard.py job <module> ...  # ensure -> remote job -> always pause
     python scripts/idle_guard.py watch             # pause as soon as nothing is running
 
-Every command except `ensure` ends with the instance paused. `guard`, `gate` and `job` pause in
-a `finally`, so a failing gate or a crashed training run cannot leave the GPU billing. That is
-the leak this script closes: on 2026-11-10 the instance ran 3 hours for one CPU manifest build
-and no GPU work at all.
+Every command except `ensure` ends with the instance paused. `exec`, `guard`, `gate` and `job`
+pause in a `finally`, so a failing gate or a crashed training run cannot leave the GPU billing.
+That is the leak this script closes: on 2026-11-10 the instance ran 3 hours for one CPU manifest
+build and no GPU work at all, and raw `jl exec` kept it up for a whole session of one-second
+inspection commands -- each wake returning a new machine_id that billed a minimum. `exec` is the
+safe form of `jl exec`; use it rather than the raw command.
 
 Standard library only: the workstation installs no ML packages (see JARVIS.md).
 """
