@@ -1,0 +1,27 @@
+# Pre-commit hooks for LungScope.
+#
+# Two layers on purpose:
+#   detect-secrets  — entropy and provider-pattern detection on staged content;
+#   precommit_guard — the project's own rules: no data, no oversized files, no
+#                     generated directories, no secrets by name or by shape.
+#
+# `pre-commit install` is run in step 01; `detect-secrets` is installed there too.
+# The guard needs only the standard library, so it works before the venv exists.
+repos:
+  - repo: https://github.com/Yelp/detect-secrets
+    rev: v1.5.0
+    hooks:
+      - id: detect-secrets
+        name: detect-secrets (staged diff)
+        args: ["--baseline", ".secrets.baseline"]
+        exclude: ^(tests/.*/local/fixtures/|frontend/reference/)
+
+  - repo: local
+    hooks:
+      - id: precommit-guard
+        name: precommit-guard (data and secrets)
+        entry: python scripts/precommit_guard.py
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [commit]

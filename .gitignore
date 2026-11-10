@@ -1,0 +1,100 @@
+# ---------- secrets (never commit) ----------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*.token
+credentials*.json
+*credentials.json
+secrets.*
+*.secret
+service-account*.json
+.netrc
+.pylidcrc
+.jarvislabs/
+.jl/
+.kaggle/
+.huggingface/
+/wandb/
+.aws/
+.gcp/
+
+# ---------- datasets and anything derived from them ----------
+# Leading slash = repo root only. Without it, src/lungscope/data/ would be ignored too.
+/data/
+/datasets/
+/storage/
+/uploads/
+*.dcm
+*.DCM
+*.mhd
+*.raw
+*.zraw
+*.nii
+*.nii.gz
+*.nrrd
+*.npy
+*.npz
+*.h5
+*.hdf5
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+# LIDC / augmented annotation XML lives under data/ only
+*.xml
+!frontend/**/*.xml
+
+# ---------- training outputs ----------
+/runs/
+/checkpoints/
+/mlruns/
+lightning_logs/
+tb_logs/
+optuna*.db
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.engine
+*.safetensors
+# published weights ARE tracked (through Git LFS, see .gitattributes)
+!model_weights/**/*.pt
+!model_weights/**/*.pth
+!model_weights/**/*.safetensors
+
+# ---------- python / env ----------
+.venv/
+/venv/
+/env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+/build/
+/dist/
+.coverage
+htmlcov/
+
+# ---------- reports with patient-derived images ----------
+reports/**/*.png
+reports/**/*.jpg
+reports/**/*.pdf
+
+# ---------- OS / editor ----------
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.log
+nohup.out
