@@ -7,7 +7,11 @@ name = "lungscope"
 version = "0.1.0"
 description = "3D lung-nodule detection, segmentation and characterisation with a Grad-CAM review dashboard"
 readme = "README.md"
-requires-python = ">=3.11,<3.12"
+# The Jarvis `pytorch` template ships Python 3.10.20 and a CUDA 13 torch 2.11.0+cu130
+# (measured, see ENVIRONMENT.md). ARCHITECTURE.md section 5.2 says 3.11; the template
+# cannot satisfy that, and every listed dependency supports 3.10, so the floor is 3.10
+# and the deviation is recorded in MODEL.md.
+requires-python = ">=3.10,<3.13"
 
 # torch is deliberately absent: the Jarvis template already provides the CUDA build
 # that matches its driver, and listing it makes `jl run .` download it a second time.
@@ -18,7 +22,10 @@ dependencies = [
     "fire>=0.6",
     "SimpleITK>=2.3",
     "pydicom>=2.4",
-    "pylidc>=0.3",
+    # pylidc is old and its latest release is 0.2.3, not 0.3: pinning >=0.3 makes the
+    # install fail outright. ARCHITECTURE.md section 5.2 flags this package as the
+    # known risk; the working pin is recorded in MODEL.md.
+    "pylidc>=0.2.3",
     "numpy>=1.26",
     "scipy>=1.11",
     "scikit-image>=0.22",

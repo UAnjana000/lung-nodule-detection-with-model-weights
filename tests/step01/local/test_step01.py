@@ -163,22 +163,38 @@ def test_pyproject_omits_torch() -> None:
 
 def test_pyproject_and_requirements_list_the_same_packages() -> None:
     """requirements.txt mirrors pyproject so a standalone clone installs the same set."""
-    import tomllib
-
-    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    # `tomllib` is 3.11+; the instance runs 3.10, so fall back to `tomli` and then to a
+    # regex rather than letting the gate depend on a stdlib version.
+    project_dependencies = _pyproject_dependencies()
     from_pyproject = {
-        re.split(r"[>=<\[]", dep.strip())[0].lower()
-        for dep in project["project"]["dependencies"]
+        re.split(r"[\[<>=\s]", dep.strip())[0].lower() for dep in project_dependencies
     }
     from_requirements = {
-        re.split(r"[>=<\[]", line.strip())[0].lower()
+        re.split(r"[\[=<> ]", line.strip())[0].lower()
         for line in (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.strip().startswith("#")
     }
     assert from_pyproject == from_requirements, (
-        f"only in pyproject: {from_pyproject - from_requirements}; "
-        f"only in requirements: {from_requirements - from_pyproject}"
+        f"only in pyproject: {sorted(from_pyproject - from_requirements)}; "
+        f"only in requirements: {sorted(from_requirements - from_pyproject)}"
     )
+
+
+def _pyproject_dependencies() -> list[str]:
+    text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    try:
+        import tomllib  # noqa: PLC0415 - 3.11+
+    except ModuleNotFoundError:
+        try:
+            import tomli as tomllib  # type: ignore[no-redef]  # noqa: PLC0415
+        except ModuleNotFoundError:
+            block = text.split("dependencies = [", 1)[1].split("]", 1)[0]
+            return [
+                line.strip().strip('",')
+                for line in block.splitlines()
+                if line.strip().startswith('"')
+            ]
+    return list(tomllib.loads(text)["project"]["dependencies"])
 
 
 def test_environment_md_documents_the_instance() -> None:
