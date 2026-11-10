@@ -23,28 +23,32 @@ Everything in step 01 that costs nothing is written, tested and committed: `pypr
 `tests/step01/local` (17 tests, 16 pass). The remaining gate lines cannot be produced without
 an instance, so the step is blocked rather than "done".
 
-1. **Budget.** `MODEL.md` "Compute" has no budget line. `STEPS.md` step 01.2 says to ask the
-   human for it and write it here before creating anything. A filesystem is billed at full
-   size even while nothing uses it.
-2. **No SSH key.** `jl ssh-key list --json` returns `[]` and `~/.ssh` is empty. Without a
-   registered key `jl exec`, `jl run`, `jl upload` and `jl download` cannot reach an instance.
-   The key must have no passphrase, because `jl` cannot answer a prompt.
-3. **L4 is not available.** `jl gpus --json` on 2026-08-13 shows
-   `L4  IN2 container  free=0  price=₹83.07/hr` and `L4 IN2 vm free=0`. `ARCHITECTURE.md` §11
-   assumes one L4; `JARVIS.md` step 2 says to confirm L4 is available in IN2. Available in IN2
-   instead: A100 ₹162.32/hr, A100-80GB ₹280.42/hr, H100 (VM) ₹657.66/hr, H200 ₹865.55/hr.
-   Choosing a different GPU changes what the human pays, so it is their decision.
+1. **Budget amount.** The spend-cap decision is made ("rupees"), but no number was given.
+   `STEPS.md` step 01.2 needs it in `MODEL.md` before creating anything. A filesystem is billed
+   at full size even while nothing uses it, so 600 GB has a standing cost of its own.
+2. ~~No SSH key.~~ **Resolved.** `~/.ssh/id_ed25519` created passphrase-free and registered as
+   `lungscope-windows` (`EDf4K4PX`).
+3. **L4 is unavailable in every region.** `jl gpus --json` on 2026-08-13: IN2 container and vm
+   both report 0 free; IN1 does not offer L4 at all. `ARCHITECTURE.md` §11 and `JARVIS.md` both
+   assume L4 at ₹41.31/hr. The cheapest available alternative is A100 at ₹84.24/hr, which is
+   slightly more than double. Choosing it changes what the human pays, so it is their decision.
 
 Nothing is running and nothing is billed: `jl list --json` is `[]`, `jl filesystem list --json`
 is `[]`, balance ₹500.00.
 
 ## Open question for the human (step 01, item 2)
 
-Record the answer in "Compute" below, then resume step 01.
+Record the answer in "Compute" above, then resume step 01.
 
-- Budget: total GPU hours or rupees.
-- SSH key: create `~/.ssh/id_ed25519` without a passphrase and register it with `jl ssh-key add`.
-- GPU: wait for L4, or use A100 / A100-80GB / H200 instead.
+- Spend cap in rupees.
+- GPU: wait for L4 at ₹41.31/hr, or take A100 at ₹84.24/hr now.
+
+### Cost arithmetic for the decision
+
+600 GB filesystem, billed for as long as it exists. At a 500-rupee balance, an L4 instance can
+run for about six hours before the balance is gone, before the filesystem cost is counted. The
+full pipeline (downloads, caches, three training runs) is a multi-hour job per `JARVIS.md`
+"Storage budget", so the cap probably needs to be well above ₹500.
 
 ## Environment
 
@@ -59,16 +63,37 @@ Record the answer in "Compute" below, then resume step 01.
 
 ## Compute (Jarvis Labs, see JARVIS.md)
 
-- Budget set by human (total GPU hours or amount): **not set — blocking step 01**
+- Budget set by human (total GPU hours or amount): **INR cap — amount not yet given — blocking step 01**
 - GPU hours used so far: 0 (nothing has been created)
 - Balance: ₹500.00 (from `jl status --json`)
 - Region: IN2
-- SSH key: **none registered** (`jl ssh-key list --json` is `[]`) — blocking step 01
+- SSH key: `lungscope-windows`, key_id `EDf4K4PX`, ed25519, passphrase-free, fingerprint
+  `SHA256:ERt2QLCaj79Qf2nKszeXNFWvFmf2vN6VToDvXy3w8Iw`. Registered 2026-08-13.
 - Filesystem: name lungscope-data, fs_id (not created), size 600 GB planned, mount /home/jl_fs, free GB (update before steps 03, 06, 08, 09)
 - Instance: machine_id (not created), GPU L4 requested but unavailable, state n/a, template (fill)
-- L4 availability on 2026-08-13 (`jl gpus --json`): container free=0, vm free=0, ₹83.07/hr.
-  Available instead in IN2: A100 ₹162.32/hr, A100-80GB ₹280.42/hr, H100 vm ₹657.66/hr,
-  H200 ₹865.55/hr.
+
+### GPU availability, all regions (`jl gpus --json`, 2026-08-13)
+
+`price_per_hour` is INR per GPU-hour, copied verbatim from the command.
+
+| GPU | Region | Workload | Free | Effective free | Spot free | ₹/hr | Spot ₹/hr |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A30 | IN2 | container | 0 | 0 | 0 | 38.88 | — |
+| **L4** | **IN2** | **vm** | **0** | **0** | **0** | **41.31** | 27.54 |
+| **L4** | **IN2** | **container** | **0** | **0** | **0** | **41.31** | 27.54 |
+| A100 | IN2 | container | 1 | 1 | 1 | 84.24 | — |
+| A100-80GB | IN2 | container | 2 | 2 | 2 | 140.94 | — |
+| RTX-PRO6000 | IN1 | vm | 0 | 0 | 0 | 207.36 | — |
+| RTX-PRO6000 | IN1 | container | 1 | 1 | 1 | 207.36 | — |
+| H100 | IN2 | vm | 4 | 6 | 4 | 330.48 | — |
+| H100 | IN2 | container | 0 | 0 | 0 | 330.48 | — |
+| H200 | IN2 | container | 3 | 5 | 3 | 434.97 | — |
+| H200 | IN2 | vm | 8 | 8 | 8 | 434.97 | — |
+
+**L4 is unavailable everywhere, not just IN2.** IN1 does not offer L4 at all (the IN1 row is
+RTX-PRO6000 only), and in IN2 both the `vm` and the `container` rows report
+`num_free_devices: 0`, `effective_num_free_devices: 0`, `spot_num_free_devices: 0`. Waiting for
+L4 and using a different GPU are therefore the only two options; "try another region" is not one.
 - Local repo folder name must be `lungscope`. Remote repo path: /home/lungscope    Remote venv: /home/lungscope/.venv
 - Remote data dir: /home/jl_fs/data    Runs: /home/jl_fs/runs    Weights staging: /home/jl_fs/model_weights_staging
 

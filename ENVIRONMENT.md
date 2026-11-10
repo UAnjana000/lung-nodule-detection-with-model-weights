@@ -14,7 +14,7 @@ the instance; nothing is estimated. A value still marked `PENDING` has not been 
 | python | 3.13.1 (local gates only; the guard needs the standard library) |
 | uv / uvx | installed (runs `uvx pytest` for the local gates) |
 | jl | 0.2.19 |
-| ssh key registered with jl | PENDING |
+| ssh key registered with jl | `lungscope-windows` (`EDf4K4PX`), ed25519, no passphrase |
 
 The workstation runs git, `MODEL.md` edits, the guard and the `tests/stepNN/local` gates only.
 It never runs the models.
