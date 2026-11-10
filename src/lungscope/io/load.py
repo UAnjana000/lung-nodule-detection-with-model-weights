@@ -199,6 +199,44 @@ def _extract_zip(path: Path) -> Path:
 # ====================================================================== dicom
 
 
+def _drop_exact_duplicate_slices(datasets: list, positions: np.ndarray, normal: np.ndarray):
+    """Remove slices that repeat another slice's position *and* pixel data exactly.
+
+    A repeated ``ImagePositionPatient`` has two very different causes, and only one of them
+    may be repaired:
+
+    * the same acquisition copied twice -- identical pixels. Dropping the copy is lossless:
+      the volume is byte-for-byte the same, because the removed plane is the same plane
+      carrying the same data. This is the one case repaired here.
+    * two different acquisitions sharing one series UID -- the pixels differ. Nothing says
+      which position is wrong, so recovering either one would be inventing geometry. Those
+      slices are kept and :func:`check_regular_spacing` still raises, which is what lets step
+      03 record the series instead of silently shearing it.
+
+    Returns ``(kept_datasets, kept_positions, dropped_count)``.
+    """
+    projected = positions @ (normal / np.linalg.norm(normal))
+    order = np.argsort(projected, kind="stable")
+    # Positions are grouped at 1e-3 mm, far finer than any real slice gap (>= 0.45 mm).
+    buckets: dict[int, list[int]] = {}
+    kept: list[int] = []
+    for index in order:
+        key = int(round(float(projected[index]) * 1e3))
+        duplicate = next(
+            (
+                other
+                for other in buckets.get(key, ())
+                if np.array_equal(datasets[index].pixel_array, datasets[other].pixel_array)
+            ),
+            None,
+        )
+        if duplicate is not None:
+            continue
+        buckets.setdefault(key, []).append(index)
+        kept.append(index)
+    return [datasets[i] for i in kept], positions[kept], len(order) - len(kept)
+
+
 def _load_dicom(path: Path) -> Scan:
     """Read DICOM slices, ordered by position along the slice normal."""
     slices = _dicom_slices(path)
@@ -217,6 +255,13 @@ def _load_dicom(path: Path) -> Scan:
     positions = np.asarray(
         [np.asarray(ds.ImagePositionPatient, dtype=np.float64) for ds in slices]
     )
+    slices, positions, dropped = _drop_exact_duplicate_slices(slices, positions, normal)
+    if dropped:
+        # Recorded, not silent: the manifest's `error` column is where a repaired scan
+        # explains itself, and `MODEL.md` lists the series this applies to.
+        repaired = f"dropped {dropped} exactly duplicated slice(s)"
+    else:
+        repaired = ""
     order, spacing_z = check_regular_spacing(positions, normal)
     slices = [slices[i] for i in order]
     positions = positions[order]
@@ -237,6 +282,8 @@ def _load_dicom(path: Path) -> Scan:
             continue
         meta[key] = float(value) if key == "slice_thickness" else str(value)
     meta.setdefault("slice_thickness", spacing_z)
+    if repaired:
+        meta["repair"] = repaired
 
     return Scan(
         array=array,

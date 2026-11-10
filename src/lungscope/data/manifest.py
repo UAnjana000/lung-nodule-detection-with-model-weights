@@ -127,6 +127,11 @@ def read_scan_into(row: Row) -> Row:
         row.slice_thickness = float(thickness)
     except (TypeError, ValueError):
         row.slice_thickness = row.spacing_z
+    # A scan that needed a lossless repair reports it, so the count is visible in the
+    # manifest rather than only in the reader's return value.
+    repair = str(scan.meta.get("repair", "") or "")
+    if repair:
+        row.error = repair
     row.readable = True
     return row
 

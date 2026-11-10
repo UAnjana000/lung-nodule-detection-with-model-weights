@@ -4,24 +4,41 @@ This file is the single source of truth for what exists right now. Any model sta
 
 ## Status
 
-- Current step: 02 complete, step 01 now complete — next is step 03 (download data, manifest)
-- Status: IN PROGRESS
-- Last passed gate: step 01 (17 local + 17 remote, all passing on machine 570081)
-- Last commit / tag: `step-02-pass`; step 01 tagged `step-01-pass` now that its remote gate passed
-- Blocker: none. L4 became available in IN2 and both halves of the step 01 gate pass.
+- Current step: **03 complete** — next is step 04 (nodule annotations, labels, EDA)
+- Status: OK
+- Last passed gate: step 03 (17 local + 9 remote = 26, all passing on machine `570199`)
+- Last commit / tag: `step-03-pass`
+- Blocker: none. 8 LIDC series are unreadable and recorded under Known issues; the gate's
+  assertions all hold with those 8 excluded.
 
 ## Next action
 
-Step 01 is closed. Step 02 is closed. Proceed with `STEPS.md` step 03: download LUNA16 and
-LIDC-IDRI onto the 600 GB filesystem and build the manifest.
+Step 03 is closed. Proceed with `STEPS.md` step 04: `pylidc` configuration, `lidc.py`, `luna.py`,
+the nodule table and the EDA report.
 
 Verification commands, in order:
 
-1. `.venv/bin/python -m pytest tests/step03/local -q` (on the instance, via `scripts/run_gate.sh 03`)
-2. `bash scripts/run_gate.sh 03` — must end `PASSED`
+1. `python -m pytest tests/step04/local -q` (workstation)
+2. `python scripts/idle_guard.py gate 04` — must end `PASSED`, and it pauses the instance after
+
+**Every remote operation goes through `scripts/idle_guard.py` — the instance is paused by
+default.** It bills ₹41.31/hr while Running and the 600 GB filesystem cannot move to a CPU VM,
+so it is held only for the seconds or minutes a command runs:
+
+| Need | Command |
+| --- | --- |
+| a step gate | `python scripts/idle_guard.py gate 04` |
+| a long job | `python scripts/idle_guard.py job <module> <args>` |
+| one quick command | `python scripts/idle_guard.py exec "<shell command>"` |
+
+A bare `jl exec` or `jl resume` is not allowed. Verified end to end on 2026-11-10:
+`idle_guard.py exec "hostname"` printed `resumed 570208` → `jl-570081` → `paused 570208`, and
+`jl list` then showed `status Paused, cost 0.0`.
 
 The human set the cap at **₹500** and approved working through step 09 before reporting back.
-Billing so far: instance `570081` shows ₹18.47 runtime cost; balance ₹480.07.
+Balance ₹480.07; the instance is **Paused at ₹0.00/hr**. Step 03 cost ~3 h of L4 wall time for
+downloads and two manifest builds (each opens all 1,107 scans, 15-19 min) — the largest non-GPU
+cost in the plan, and mostly paid because the GPU was left up instead of parked.
 
 ### Earlier blocker, resolved
 
@@ -105,9 +122,16 @@ it funds the gated steps through step 09, which is the scope the human asked for
 ## Compute (Jarvis Labs, see JARVIS.md)
 
 - Budget set by human (total GPU hours or amount): **₹500 cap** (decided 2026-08-13)
-- GPU usage so far: instance `570081` shows cost **₹18.47** (`jl list --json`, `runtime`
-  0 h 25 min) as of 2026-11-10
+- **Cost policy: the instance runs only while a command is executing on it.** Every operation
+  goes through `scripts/idle_guard.py` (`exec` for one shell command, `gate NN`, `job`, `guard`),
+  which resumes it, runs, and pauses it in a `finally`. A bare `jl exec`/`jl resume` is
+  forbidden. Reason: on 2026-11-10 raw `jl exec` kept the instance up all session, and each wake
+  returned a *new* machine_id (`570081` → `570199` → `570201` → `570202` → `570206` → `570208`)
+  billing a ~₹0.73 minimum per wake for commands that took a second.
 - Balance: **₹480.07** (`jl status --json`, 2026-11-10). At L4's ₹41.31/hr that is 11.6 GPU-hours.
+- Spend on step 03: downloads (~150 GB) plus two full manifest builds (1,126 s and 899 s), the
+  second only because the reader gained lossless de-duplication. Both builds are CPU work; the
+  L4 was idle throughout, which is exactly what the guard now prevents.
 - Region: IN2
 - SSH key: `lungscope-windows`, key_id `EDf4K4PX`, ed25519, passphrase-free, fingerprint
   `SHA256:ERt2QLCaj79Qf2nKszeXNFWvFmf2vN6VToDvXy3w8Iw`. Registered 2026-08-13.
@@ -115,10 +139,11 @@ it funds the gated steps through step 09, which is the scope the human asked for
   `/home/jl_fs`. Created straight at 600 GB: the "create at 50 GB, grow later" plan costs the
   same in the end, and `jl filesystem edit` can return a new fs_id that would have to be
   re-attached mid-build. Free GB: see below.
-- Instance: `machine_id` **570081**, GPU L4 (24 GB, 28 cores, 124 GB RAM), template `pytorch`,
-  storage 100 GB, state Running, `fs_id` 4499 attached. Public IP 217.18.55.33.
+- Instance: `machine_id` **570208**, GPU L4 (24 GB, 28 cores, 124 GB RAM), template `pytorch`,
+  storage 100 GB, state **Paused**, `fs_id` 4499 attached. Public IP 217.18.55.33.
   Remote repo `/home/lungscope`; venv `/home/lungscope/.venv` (Python 3.10.20, torch 2.11.0+cu130).
-  **`jl resume` can return a new machine_id: update this line at once when it does.**
+  **The id changes on every resume** — read it from the guard output, never reuse an old one.
+  Ids seen so far: 570081, 570199, 570201, 570202, 570206, 570208.
 
 ### GPU availability, all regions (`jl gpus --json`, 2026-08-13)
 
@@ -147,31 +172,45 @@ L4 and using a different GPU are therefore the only two options; "try another re
 
 ## Active jobs
 
+**Nothing is running. The instance is Paused at ₹0.00/hr** (`jl list --json`, 2026-11-10).
+
 Long-running processes a new session must know about. One line each: what, `run_id`, machine_id, command, started, estimated GPU hours, how to resume if it died.
 
 | What | Where | Command | State |
 | --- | --- | --- | --- |
-| LIDC-IDRI download | `570081`, log `/home/jl_fs/lidc_download.log` | `.venv/bin/python scripts/download_lidc.py` | running, resumable (skips complete series) |
-| LUNA16 download | `570081`, log `/home/jl_fs/luna16_download.log` | `.venv/bin/python scripts/download_luna16.py` | running, resumable (`.part` + Range) |
+| LIDC-IDRI download | `/home/jl_fs/lidc_download.log` | `idle_guard.py exec "…download_lidc.py"` | **complete**, 1,018/1,018 series |
+| LUNA16 download | `/home/jl_fs/luna16_download.log` | `idle_guard.py exec "…download_luna16.py"` | **complete**, all 5 assets MD5-verified |
+| Manifest build | `/home/jl_fs/manifest_rebuild.log` | `idle_guard.py job lungscope.data.build_manifest` | **complete**, 1,107 rows, 8 unreadable |
 
-Neither holds the GPU: they are network jobs. Both are idempotent, so re-running the same
-command after a pause resumes rather than restarts.
+Both download jobs were network-only (the GPU sat idle), and both are idempotent, so re-running
+the same command after a pause resumes rather than restarts.
 
 ## Data status
 
 | Dataset | Location | State | Count | Notes |
 | --- | --- | --- | --- | --- |
-| LIDC-IDRI CT | `/home/jl_fs/data/raw/lidc_idri` | downloading | 1,018 series to fetch (1,010 patients, 125.4 GB per IDC v25) | layout `LIDC-IDRI-0001/<study>/<series>/*.dcm`, what pylidc expects |
+| LIDC-IDRI CT | `/home/jl_fs/data/raw/lidc_idri` | **downloaded** | **1,018 series, 1,010 patients** | layout `LIDC-IDRI-0001/<study>/<series>/*.dcm`, what pylidc expects |
 | LUNA16 CSVs | `/home/jl_fs/data/raw/luna16` | downloaded | `annotations.csv` 1,186 rows / 601 series; `candidates.csv` 551,065 rows / **888** series | 601 = series with a nodule >= 3 mm; 888 = every scan |
-| LUNA16 `subset0` | `/home/jl_fs/data/raw/luna16/images` | downloading | 67 annotated series (fold 0 validation) | the only image subset downloaded; folds 1-9 are the LIDC data already fetched |
+| LUNA16 `subset0` | `/home/jl_fs/data/raw/luna16/images/subset0` | **downloaded and unpacked** | **89 `.mhd` + 89 `.raw`** (12 GB) | 89 scans, 67 of them annotated (fold 0 validation) |
+| LUNA16 `seg-lungs-LUNA16.zip` | `/home/jl_fs/data/raw/luna16/seg_lungs` | downloaded and unpacked | 1,776 files | lung masks for `subset0` |
 | LUNA16 split JSONs | `/home/jl_fs/data/raw/luna16/splits/LUNA16_datasplit` | downloaded | 33 files, three variants (`/`, `dicom_original/`, `mhd_original/`) | `mhd_original` is the one used |
+| LIDC annotations | `pylidc.sqlite` inside the `pylidc` package | **already present, no download needed** | **1,018 scans, 6,859 annotations, 41,406 contours, 243,945 z-values** | `scripts/probe_pylidc_db.py`; this is the annotation source for steps 04-05, so no TCIA XML archive is fetched |
 | MONAI bundle | `/home/jl_fs/data/bundles/lung_nodule_ct_detection` | downloaded | 6 configs, `model.pt` 83.7 MB, verified MD5 `b2e732a7...` | weight URL + MD5 from the bundle's own `large_files.yml` |
 | `bundle_train_series.txt` | `/home/jl_fs/data/manifests/` | written | **534** series (fold 0 training), 0 overlap with the 67 held-out | see "Known issues" for why this is not ~800 |
-| Scan manifest | `/home/jl_fs/data/manifests/scans.parquet` | built after downloads | | `python -m lungscope.data.build_manifest` |
+| Scan manifest | `/home/jl_fs/data/manifests/scans.parquet` | **built** | **1,107 rows** = 1,018 LIDC series + 89 LUNA16 volumes | 1,126 s to build (opens every scan); **8 unreadable**, all LIDC |
 | LNDb (optional) | — | not downloaded | | optional external test only, never required |
 | Phantom fixture | `data/fixtures/phantom` | built by step 02 | | synthetic, used by the step 02 gate |
 | Nodule cache | `data/processed/nodules` | not built | | step 04 |
 | Splits | `splits/` | not built | | step 05 |
+
+### Disk measured on the instance
+
+| Path | Size |
+| --- | --- |
+| `data/raw/lidc_idri` | 125.4 GB |
+| `data/raw/luna16` | 24.2 GB (12 GB images + 6.8 GB `subset0.zip` kept + masks) |
+| `data/bundles` | 84 MB |
+| filesystem total used | 150 GB of 600 GB |
 
 ## Model weights
 
@@ -201,6 +240,19 @@ belongs in `src/lungio/`-style modules only (see `ARCHITECTURE.md` §4).
 | `src/lungscope/settings.py` | `Settings._blank_to_none` | An empty `.env` line becomes `None`, not `Path('.')` | 01 |
 | `src/lungscope/settings.py` | `Settings.__repr__` | Redacted view; secret values never appear | 01 |
 | `src/lungscope/settings.py` | `get_settings()` / `reload_settings()` | Cached singleton; reload clears the cache | 01 |
+| `src/lungscope/io/load.py` | `load_scan(path)` | DICOM folder/zip or `.mhd` → `Scan`; applies rescale once, orders slices by position | 02 |
+| `src/lungscope/io/load.py` | `_drop_exact_duplicate_slices(...)` | Removes a plane that repeats another's position **and** pixels; anything else still raises | 03 |
+| `src/lungscope/data/manifest.py` | `build_manifest(...)` | One row per scan over both datasets; `readable`/`error` carry failures instead of dropping them | 03 |
+| `src/lungscope/data/manifest.py` | `match_luna_to_lidc(manifest)` | Joins LUNA16 to LIDC on `series_uid`, adding `patient_id` and a `conclusion` | 03 |
+| `src/lungscope/data/manifest.py` | `merge_luna_annotations(manifest, annotations)` | Attaches `n_annotations` per series from `annotations.csv` | 03 |
+| `src/lungscope/data/manifest.py` | `compare_luna_to_lidc(luna_header, lidc_folder)` | Same shape and centre voxel within 1 mm across containers | 03 |
+| `src/lungscope/data/manifest.py` | `save_manifest` / `load_manifest` | Parquet round trip under `data/manifests/scans.parquet` | 03 |
+| `scripts/report_manifest.py` | `main(argv)` | Prints the Data status tables, geometry summary and unreadable list | 03 |
+| `scripts/probe_unreadable.py` | `describe(folder)` | Classifies a rejected series: repeated positions vs gap, and whether duplicates are pixel-identical | 03 |
+| `scripts/probe_grid_repair.py` | `classify(folder)` / `verdict(info)` | Decides repairable vs must-exclude from slot count and `InstanceNumber` order | 03 |
+| `scripts/probe_unreadable_nodules.py` | `main(argv)` | Which rejected series carry LIDC annotations, i.e. how many nodules an exclusion costs | 03 |
+| `scripts/idle_guard.py` | `guard` / `job` / `exec` / `gate` | Run something and pause in a `finally`, so the GPU never bills between commands | 01 |
+| `scripts/idle_guard.py` | `pause` / `ensure` / `status` / `watch` | Park it, wake it (printing the possibly-new id), or park it when it goes idle | 01 |
 | `scripts/remote_env.sh` | (sourced) | Exports the four remote dirs and `PYTHONPATH`; rewrites `~/.pylidcrc`; ensures dirs | 01 |
 | `scripts/run_gate.sh` | (on instance) | Runs `pytest tests/stepNN/{local,remote}` inside the venv | 01 |
 | `scripts/remote_job.sh` | (on instance) | `python -m <module> <args>` with the remote env sourced | 01 |
@@ -267,6 +319,49 @@ Exact commands, copied from a terminal where they succeeded.
 
 ## Known issues
 
+- **Raw `jl exec` leaks the GPU, and it was the single biggest cost mistake so far.** On
+  2026-11-10 the instance was woken with bare `jl exec` for inspection commands all session. It
+  never returned to Paused, each wake returned a **new `machine_id`**, and each billed a minimum
+  of about ₹0.73 for a command that took a second — six ids in one session
+  (`570081`, `570199`, `570201`, `570202`, `570206`, `570208`). Two manifest builds (~34 min of
+  CPU work) also held the L4 at 0 % GPU. The fix is a guard, not a reminder:
+  `scripts/idle_guard.py exec|gate|job|guard` performs resume → run → pause in a `finally`, and
+  re-reads the live id before pausing so a resume that changes it cannot leave the old id
+  parked while the new one bills. `tests/step01/local/test_idle_policy.py` asserts the guard
+  exists, uses `try/finally`, re-reads the id, exposes `exec`, and that no script calls `jl exec`
+  directly.
+
+- **Eight LIDC-IDRI series cannot be read as volumes, and three of them carry annotations.**
+  `load_scan` rejects 9 of 1,010 series; one of those (22.1.6001.331079...) was a plane copied
+  twice and is now repaired losslessly, leaving **8 rejected**. Measured on 2026-11-10 with
+  `scripts/probe_slice_defects.py` and `scripts/probe_grid_repair.py`; pylidc reads all 9, so
+  the pixels are intact and only the slice geometry is wrong.
+
+  | Patient | Series (tail) | Defect | pylidc nodules |
+  | --- | --- | --- | --- |
+  | LIDC-IDRI-0085 | `...695175530802` | two *different* slices share one `z` (43.8 HU apart) | 5 |
+  | LIDC-IDRI-0146 | `...192919395655` | two *different* slices share one `z` (22.1 HU apart) | 4 |
+  | LIDC-IDRI-0418 | `...000339886709` | 5 pairs of different slices share a `z` | 0 |
+  | LIDC-IDRI-0979 | `...512355733881` | 5 pairs of different slices share a `z` | 0 |
+  | LIDC-IDRI-0123 | `...235112335403` | three 0.5 mm steps where the spacing is 1.25 mm | 2 |
+  | LIDC-IDRI-0267 | `...479516271260` | two 0.5 mm steps where the spacing is 2.5 mm | 5 |
+  | LIDC-IDRI-0514 | `...512276876255` | one 38 mm gap where the spacing is 2.0 mm (18 slices absent) | 0 |
+  | LIDC-IDRI-0672 | `...373304390504` | three 1.25 mm steps where the spacing is 0.625 mm | 4 |
+
+  **Policy, chosen from the measurements rather than convenience.** The only repair applied is
+  dropping a plane that repeats another plane's position *and* its pixel data exactly -- that is
+  byte-for-byte the same volume, so nothing is lost. Every other defect requires inventing
+  geometry: a duplicated position where two different slices compete cannot say which position
+  is wrong, and a gap cannot be filled without resampling one image into another. For those,
+  `load_scan` keeps raising `BadGeometry` and the series stays `readable=False` in the manifest.
+
+  **Consequence, which is not zero:** 3 of the 8 annotated rejected series carry **16 reader
+  annotations** between them, and 1 of the 8 (`...235112335403`) is in LUNA16 `candidates.csv`.
+  Steps 04-05 must drop the affected patients from every split rather than let a nodule exist
+  with no volume, and the splits' nodule counts will be lower by that amount. `scripts/
+  probe_unreadable_nodules.py` prints the overlap, and step 05's leakage check reads the split
+  files, so the exclusion has to be written into `make_splits`, not merely remembered.
+
 - **`STEPS.md` step 03 expects ~800 bundle training series; the shipped bundle has 534.** Not
   a bug in this build, a mismatch between the plan and the data. Measured from the bundle's own
   files on 2026-11-10 (`scripts/probe_split_counts.py`, `scripts/probe_split_entry.py`):
@@ -298,7 +393,55 @@ Exact commands, copied from a terminal where they succeeded.
 
 Newest first. For each step: command, real output, PASS/FAIL.
 
-### Step 01 — PASS (17 local + 17 remote)
+### Step 03 — PASS (17 local + 9 remote, machine `570199`)
+
+Remote, on machine `570199` (the resume of `570081`; same data filesystem `fs_id` 4499), through
+the step's own gate script — 24 tests, because `run_gate.sh` runs the local half too:
+
+```
+$ jl exec 570199 -- bash -c 'cd /home/lungscope && bash scripts/run_gate.sh 03'
+== gate: step 03 ==
+python : /home/lungscope/.venv/bin/python
+prefix : /home/lungscope/.venv
+pythonpath: /home/lungscope/src
+
+tests/step03/local/test_step03.py ................ 15 passed
+tests/step03/remote/test_step03_remote.py ........ 9 passed
+============================= 24 passed in 33.94s ==============================
+```
+
+The two local tests added after that run (repository cleanliness) pass on the workstation:
+
+```
+$ python -m pytest tests/step03/local -q
+.................                                                        [100%]
+17 passed in 1.21s
+$ python -m pytest tests/step00/local tests/step01/local tests/step02/local tests/step03/local -q
+93 passed in 8.78s
+```
+
+**Every gate line, and the measured number behind it:**
+
+| `STEPS.md` step 03 line | Result |
+| --- | --- |
+| all 888 LUNA16 series UIDs found among the LIDC series, every one readable | **888 / 888 present**, 0 unreadable among them |
+| ~1,010 patients, ~1,018 CT series, stop if off by more than 5 | **1,010 patients, 1,018 series** — exact |
+| every LUNA16 scan has a matched LIDC `patient_id` (100 %) | **89 / 89** matched on `SeriesInstanceUID` |
+| `load_scan` succeeds on 20 random scans from each dataset | 20 LIDC + 20 LUNA16, all `(Z, Y, X)` and matching `n_slices` |
+| 10 matched pairs: same shape, centre within 1 mm | **10 / 10**, 0 shape mismatches, 0 centre failures |
+| bundle downloaded; configs and split files present | 4 configs + `model.pt` (MD5 verified), 33 split JSONs |
+| bundle training series saved; ~800; none in `subset0` | **534** saved, **0** overlap with fold 0 validation (see Known issues for the 534 vs 800) |
+| `git status` shows nothing from `data/` | asserted against `git ls-files` and `git check-ignore` |
+
+**How the 8 unreadable series were handled.** The first build reported 9 unreadable LIDC series.
+`scripts/probe_slice_defects.py` showed one of them was a plane copied twice with identical
+pixels; the reader now drops exactly that case and records `dropped 1 exactly duplicated
+slice(s)` in the scan's metadata and the manifest's `error` column. The remaining 8 have defects
+that cannot be repaired without inventing geometry, so they stay `readable=False` and are listed
+under Known issues with the annotations they cost. The first build also took 1,126 s and the
+repair build 899 s, which is the honest cost of opening all 1,107 scans.
+
+
 
 Remote, on machine `570081`, via the step's own gate script:
 

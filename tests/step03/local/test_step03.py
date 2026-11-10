@@ -268,3 +268,147 @@ def test_unreadable_scan_becomes_a_row_not_an_exception(tmp_path: Path) -> None:
     filled = read_scan_into(row)
     assert filled.readable is False
     assert filled.error, "the error must be captured for Known issues"
+
+
+# ==================================================== slice-position defect policy
+
+
+def _written_dicom(folder: Path, z_positions: list[float], payloads: list[bytes]) -> None:
+    """Write a tiny DICOM series with the given slice positions and pixel payloads.
+
+    A real LIDC defect is a *position* problem, so the test has to control the positions
+    directly. Each slice is a 2x2 int16 image whose pixels come from ``payloads``.
+    """
+    from pydicom.dataset import Dataset, FileMetaDataset
+    from pydicom.uid import ExplicitVRLittleEndian, generate_uid
+
+    import numpy as np
+
+    folder.mkdir(parents=True, exist_ok=True)
+    series_uid = generate_uid()
+    study_uid = generate_uid()
+    for index, (z, payload) in enumerate(zip(z_positions, payloads, strict=True)):
+        meta = FileMetaDataset()
+        meta.MediaStorageSOPClassUID = "1.2.840.10008.5.1.4.1.1.2"
+        meta.MediaStorageSOPInstanceUID = generate_uid()
+        meta.TransferSyntaxUID = ExplicitVRLittleEndian
+        dataset = Dataset()
+        dataset.file_meta = meta
+        dataset.SOPClassUID = "1.2.840.10008.5.1.4.1.1.2"
+        dataset.SOPInstanceUID = meta.MediaStorageSOPInstanceUID
+        dataset.StudyInstanceUID = study_uid
+        dataset.SeriesInstanceUID = series_uid
+        dataset.InstanceNumber = index + 1
+        dataset.PatientID = "TEST"
+        dataset.Rows = 2
+        dataset.Columns = 2
+        dataset.PixelSpacing = [0.5, 0.5]
+        dataset.SliceThickness = 1.0
+        dataset.ImageOrientationPatient = [1, 0, 0, 0, 1, 0]
+        dataset.ImagePositionPatient = [0.0, 0.0, float(z)]
+        dataset.BitsAllocated = 16
+        dataset.BitsStored = 16
+        dataset.HighBit = 15
+        dataset.PixelRepresentation = 1
+        dataset.SamplesPerPixel = 1
+        dataset.PhotometricInterpretation = "MONOCHROME2"
+        dataset.RescaleSlope = 1.0
+        dataset.RescaleIntercept = 0.0
+        dataset.PixelData = np.asarray(payload, dtype=np.int16).reshape(2, 2).tobytes()
+        dataset.save_as(folder / f"{index:03d}.dcm", enforce_file_format=True)
+
+
+def _load(path: Path):
+    from lungscope.io.load import load_scan
+
+    return load_scan(path)
+
+
+def test_identical_slices_at_one_position_are_dropped_losslessly(tmp_path: Path) -> None:
+    """A plane copied twice is removed, and the volume is otherwise unchanged.
+
+    The removed plane carries exactly the pixels the surviving plane carries, so nothing is
+    interpolated or invented: the volume is the same volume.
+    """
+    import numpy as np
+
+    planes = [np.full((2, 2), v, np.int16) for v in (10, 20, 30)]
+    _written_dicom(tmp_path, [0.0, 1.0, 1.0, 2.0], [planes[0], planes[1], planes[1], planes[2]])
+
+    scan = _load(tmp_path)
+    assert scan.array.shape[0] == 3, "the duplicated plane must be removed"
+    assert np.all(np.diff(scan.array.astype(int), axis=0) > 0)
+    assert "duplicated" in scan.meta.get("repair", "")
+    assert scan.spacing_xyz[2] == pytest.approx(1.0)
+
+
+def test_different_slices_at_one_position_still_raise(tmp_path: Path) -> None:
+    """Two *different* acquisitions at one position must not be silently merged.
+
+    Nothing in the series says which position is wrong, so recovering either slice would be
+    inventing geometry. The reader must refuse, and step 03 records the series instead.
+    """
+    import numpy as np
+
+    from lungscope.errors import BadGeometry
+
+    planes = [np.full((2, 2), v, np.int16) for v in (10, 20, 30)]
+    other = np.full((2, 2), 999, np.int16)
+    _written_dicom(tmp_path, [0.0, 1.0, 1.0, 2.0], [planes[0], planes[1], other, planes[2]])
+
+    with pytest.raises(BadGeometry, match="duplicate"):
+        _load(tmp_path)
+
+
+def test_a_missing_slice_gap_is_never_padded(tmp_path: Path) -> None:
+    """A gap in the slice sequence is reported, not filled with synthetic slices."""
+    import numpy as np
+
+    from lungscope.errors import BadGeometry
+
+    planes = [np.full((2, 2), v, np.int16) for v in (10, 20, 30)]
+    _written_dicom(tmp_path, [0.0, 1.0, 3.0], planes)
+
+    with pytest.raises(BadGeometry, match="irregular"):
+        _load(tmp_path)
+
+
+# ============================================================ repository cleanliness
+
+
+def test_git_does_not_track_anything_under_the_data_dirs() -> None:
+    """`STEPS.md` step 03: "git status shows nothing from data/".
+
+    Checked against git itself rather than by looking at the directory, because the point is
+    that no downloaded byte can reach a commit. `runs/` and `storage/` are included for the
+    same reason: `JARVIS.md` keeps all three out of the repository.
+    """
+    import subprocess
+
+    tracked = subprocess.run(
+        ["git", "ls-files"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    offenders = [
+        path
+        for path in tracked
+        if path.split("/")[0] in {"data", "runs", "storage"}
+    ]
+    assert not offenders, f"git tracks files that must stay local: {offenders[:10]}"
+
+
+def test_download_targets_are_gitignored() -> None:
+    """The downloader's output folders are ignored, so a stray `git add -A` cannot add them."""
+    import subprocess
+
+    for path in ("data/raw/luna16/annotations.csv", "data/manifests/scans.parquet"):
+        result = subprocess.run(
+            ["git", "check-ignore", "-q", path],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, f"{path} is not gitignored"
