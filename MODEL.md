@@ -5,16 +5,46 @@ This file is the single source of truth for what exists right now. Any model sta
 ## Status
 
 - Current step: 01
-- Status: READY            (READY | IN_PROGRESS | BLOCKED | DONE)
-- Last passed gate: step 00 (37 local tests, 0 remote — folder empty)
-- Last commit / tag: step-00-pass
-- Blocker: none
+- Status: BLOCKED
+- Last passed gate: step 00 (37 local, 0 remote — folder empty)
+- Last commit / tag: step-00-pass, then `step 01: blocked`
+- Blocker: needs two human decisions before any billing starts, and L4 is unavailable
 
 ## Next action
 
-Do step 01 in `STEPS.md`. It needs a decision from the human before any billing starts:
-the compute budget (step 01.2) and approval to create the `lungscope-data` filesystem and the
-L4 instance. Ask for both before creating either.
+The human must answer three things (see "Blocker detail"). Then step 01 resumes at STEPS.md
+step 01 item 2.
+
+## Blocker detail
+
+Everything in step 01 that costs nothing is written, tested and committed: `pyproject.toml`,
+`requirements.txt`, `scripts/remote_env.sh`, `scripts/run_gate.sh`, `scripts/remote_job.sh`,
+`scripts/remote_test.sh`, `src/lungscope/settings.py`, `ENVIRONMENT.md` (as a template), and
+`tests/step01/local` (17 tests, 16 pass). The remaining gate lines cannot be produced without
+an instance, so the step is blocked rather than "done".
+
+1. **Budget.** `MODEL.md` "Compute" has no budget line. `STEPS.md` step 01.2 says to ask the
+   human for it and write it here before creating anything. A filesystem is billed at full
+   size even while nothing uses it.
+2. **No SSH key.** `jl ssh-key list --json` returns `[]` and `~/.ssh` is empty. Without a
+   registered key `jl exec`, `jl run`, `jl upload` and `jl download` cannot reach an instance.
+   The key must have no passphrase, because `jl` cannot answer a prompt.
+3. **L4 is not available.** `jl gpus --json` on 2026-08-13 shows
+   `L4  IN2 container  free=0  price=₹83.07/hr` and `L4 IN2 vm free=0`. `ARCHITECTURE.md` §11
+   assumes one L4; `JARVIS.md` step 2 says to confirm L4 is available in IN2. Available in IN2
+   instead: A100 ₹162.32/hr, A100-80GB ₹280.42/hr, H100 (VM) ₹657.66/hr, H200 ₹865.55/hr.
+   Choosing a different GPU changes what the human pays, so it is their decision.
+
+Nothing is running and nothing is billed: `jl list --json` is `[]`, `jl filesystem list --json`
+is `[]`, balance ₹500.00.
+
+## Open question for the human (step 01, item 2)
+
+Record the answer in "Compute" below, then resume step 01.
+
+- Budget: total GPU hours or rupees.
+- SSH key: create `~/.ssh/id_ed25519` without a passphrase and register it with `jl ssh-key add`.
+- GPU: wait for L4, or use A100 / A100-80GB / H200 instead.
 
 ## Environment
 
@@ -22,17 +52,23 @@ L4 instance. Ask for both before creating either.
 - Venv path: `/home/lungscope/.venv` on the Jarvis instance (created by `jl run .`, see JARVIS.md)
 - Local machine: git 2.49, git-lfs 3.6.1, jl (authenticated), python 3.13.1, uv/uvx
 - Python version: (fill at step 01, on the instance)
-- torch / CUDA / GPU name / GPU memory: (fill at step 01)
-- Free disk at `data/`: (fill at step 01)
-- Secrets: in `.env` (never committed). Names only, never values: (fill)
+- torch / CUDA / GPU name / GPU memory: (fill at step 01, on the instance)
+- Free disk at `data/`: (fill at step 01, on the instance)
+- Secrets: in `.env` (never committed). Names only, never values: `HF_TOKEN`, `WANDB_API_KEY`,
+  `LUNGSCOPE_API_TOKEN`. Read through `lungscope.settings.get_settings()`; `repr()` shows `***`.
 
 ## Compute (Jarvis Labs, see JARVIS.md)
 
-- Budget set by human (total GPU hours or amount): (human fills)
-- GPU hours used so far: 0
+- Budget set by human (total GPU hours or amount): **not set — blocking step 01**
+- GPU hours used so far: 0 (nothing has been created)
+- Balance: ₹500.00 (from `jl status --json`)
 - Region: IN2
-- Filesystem: name lungscope-data, fs_id (fill), size 600 GB, mount /home/jl_fs, free GB (update before steps 03, 06, 08, 09)
-- Instance: machine_id (fill), GPU L4, state (running | paused), template (fill)
+- SSH key: **none registered** (`jl ssh-key list --json` is `[]`) — blocking step 01
+- Filesystem: name lungscope-data, fs_id (not created), size 600 GB planned, mount /home/jl_fs, free GB (update before steps 03, 06, 08, 09)
+- Instance: machine_id (not created), GPU L4 requested but unavailable, state n/a, template (fill)
+- L4 availability on 2026-08-13 (`jl gpus --json`): container free=0, vm free=0, ₹83.07/hr.
+  Available instead in IN2: A100 ₹162.32/hr, A100-80GB ₹280.42/hr, H100 vm ₹657.66/hr,
+  H200 ₹865.55/hr.
 - Local repo folder name must be `lungscope`. Remote repo path: /home/lungscope    Remote venv: /home/lungscope/.venv
 - Remote data dir: /home/jl_fs/data    Runs: /home/jl_fs/runs    Weights staging: /home/jl_fs/model_weights_staging
 
@@ -79,6 +115,14 @@ belongs in `src/lungio/`-style modules only (see `ARCHITECTURE.md` §4).
 | `scripts/precommit_guard.py` | `has_data_extension(path)` | `.dcm .mhd .raw .zraw .nii[.gz] .npy .npz .h5 .xml .zip` | 00 |
 | `scripts/precommit_guard.py` | `scan_text(path)` | Returns which credential rules fire, never the value | 00 |
 | `scripts/precommit_guard.py` | `is_prose(path)` | Markdown is exempt from the credential-shape scan (it quotes the rules) | 00 |
+| `src/lungscope/settings.py` | `Settings` | BaseSettings over `.env`; secrets are `SecretStr`; `data_dir`/`storage_dir`/`runs_dir`/`weights_dir`/`splits_dir` resolved | 01 |
+| `src/lungscope/settings.py` | `Settings._blank_to_none` | An empty `.env` line becomes `None`, not `Path('.')` | 01 |
+| `src/lungscope/settings.py` | `Settings.__repr__` | Redacted view; secret values never appear | 01 |
+| `src/lungscope/settings.py` | `get_settings()` / `reload_settings()` | Cached singleton; reload clears the cache | 01 |
+| `scripts/remote_env.sh` | (sourced) | Exports the four remote dirs and `PYTHONPATH`; rewrites `~/.pylidcrc`; ensures dirs | 01 |
+| `scripts/run_gate.sh` | (on instance) | Runs `pytest tests/stepNN/{local,remote}` inside the venv | 01 |
+| `scripts/remote_job.sh` | (on instance) | `python -m <module> <args>` with the remote env sourced | 01 |
+| `scripts/remote_test.sh` | (workstation) | `jl run . --script scripts/run_gate.sh`, polls `jl run logs`, prints the tail | 01 |
 
 ## Commands that work
 
@@ -88,6 +132,14 @@ Exact commands, copied from a terminal where they succeeded.
 - Guard, staged set: `python scripts/precommit_guard.py` → `GUARD OK`
 - Guard, explicit paths (no index touched): `python scripts/precommit_guard.py --paths <paths...>`
 - Ignore check, one path: `git check-ignore -q --no-index <path>` (exit 0 = ignored, 1 = tracked)
+- Step 01 local gate, on this machine (pydantic is not in the base local env):
+  `$env:PYTHONPATH="src"; uvx --with pydantic --with pydantic-settings pytest tests/step01/local -q`
+- Settings smoke test:
+  `$env:PYTHONPATH="src"; python -c "from lungscope.settings import get_settings; print(get_settings())"`
+- Compute inventory: `jl status --json` (balance and resource counts), `jl list --json`,
+  `jl filesystem list --json`, `jl ssh-key list --json`, `jl gpus --json` (per-region free GPUs)
+- Reading `jl ... --json` output on Windows: `Out-File -Encoding utf8` writes a BOM, so
+  `json.load` fails with "Unexpected UTF-8 BOM"; decode with `utf-8-sig` first.
 
 ## Decisions and deviations
 
@@ -114,6 +166,14 @@ Exact commands, copied from a terminal where they succeeded.
 ## Gate log
 
 Newest first. For each step: command, real output, PASS/FAIL.
+
+- Step 01 (blocked, not passed): `pyproject.toml`, `requirements.txt`, the four remote scripts,
+  `src/lungscope/settings.py` and `tests/step01/local` are written. `16 of 17` local tests pass;
+  the 17th refuses to pass while `ENVIRONMENT.md` still says `PENDING`, which is deliberate. The
+  remote half needs an instance, so no gate output exists for it.
+- Step 01 settings bug found and fixed: `.env.example` ships `LUNGSCOPE_DATA_DIR=` with an empty
+  value, which pydantic turned into `Path('.')`, so `data_dir` resolved to the current directory.
+  `Settings._blank_to_none` now maps blank to `None`.
 
 ### Step 00 — 2026-08-13 — PASS
 

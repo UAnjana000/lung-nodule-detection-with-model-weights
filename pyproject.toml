@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lungscope"
+version = "0.1.0"
+description = "3D lung-nodule detection, segmentation and characterisation with a Grad-CAM review dashboard"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+
+# torch is deliberately absent: the Jarvis template already provides the CUDA build
+# that matches its driver, and listing it makes `jl run .` download it a second time.
+# See JARVIS.md "The dedicated venv".
+dependencies = [
+    "monai>=1.3",
+    "pytorch-ignite>=0.5",
+    "fire>=0.6",
+    "SimpleITK>=2.3",
+    "pydicom>=2.4",
+    "pylidc>=0.3",
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "scikit-image>=0.22",
+    "scikit-learn>=1.4",
+    "pandas>=2.1",
+    "pyarrow>=15.0",
+    "lxml>=5.0",
+    "pyyaml>=6.0",
+    "pydantic>=2.6",
+    "pydantic-settings>=2.2",
+    "python-dotenv>=1.0",
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.29",
+    "python-multipart>=0.0.9",
+    "pillow>=10.2",
+    "matplotlib>=3.8",
+    "tqdm>=4.66",
+    "tensorboard>=2.16",
+    "idc-index>=0.7",
+    "pytest>=8.1",
+    "httpx>=0.27",
+    "pre-commit>=3.7",
+    "detect-secrets>=1.4",
+]
+
+[project.optional-dependencies]
+# Later steps only: hyper-parameter search in the tuning stage.
+tune = ["optuna>=3.6"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["lungscope*"]
+
+[tool.pytest.ini_options]
+# The remote gate runs `pytest tests/stepNN/remote -q`; keeping the rootdir at the
+# repo top lets tests import `lungscope` through PYTHONPATH without installation.
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]
