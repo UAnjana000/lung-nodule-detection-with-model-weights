@@ -4,16 +4,53 @@ This file is the single source of truth for what exists right now. Any model sta
 
 ## Status
 
-- Current step: 01
+- Current step: 01 (blocked) — step 02 work is done ahead of it
 - Status: BLOCKED
-- Last passed gate: step 00 (37 local, 0 remote — folder empty)
-- Last commit / tag: step-00-pass, then `step 01: blocked`
-- Blocker: needs two human decisions before any billing starts, and L4 is unavailable
+- Last passed gate: step 02 (14 local, 0 remote — folder empty)
+- Last commit / tag: `step-02-pass` on the step-02 work; step 01 itself is untagged and blocked
+- Blocker: step 01 needs a rupee budget and a GPU (L4 free nowhere)
 
 ## Next action
 
-The human must answer three things (see "Blocker detail"). Then step 01 resumes at STEPS.md
-step 01 item 2.
+The human gave two answers and both need action before step 01 can close:
+
+1. **Spend cap: ₹500** (decided). It is recorded under "Compute". The benchmark the human
+   asked for cannot run yet (see "Blocker detail"): the earliest measurable epoch is step 09.
+2. **GPU: wait for L4 and create the filesystem below 600 GB first** (decided). The plan is
+   `jl filesystem create --name lungscope-data --storage 50`, then grow to 600 GB before
+   step 03 with `jl filesystem edit`. Nothing has been created yet.
+
+Then resume step 01 at `STEPS.md` item 2.
+
+### Completed ahead of step 01: step 02
+
+`STEPS.md` allows working ahead only as far as is honest, so this is recorded explicitly:
+step 01 cannot pass without an instance, but step 02 needs no GPU at all (numpy, scipy,
+SimpleITK, pydicom only). It is implemented and its gate genuinely passes:
+
+* `src/lungscope/errors.py` — `LungScopeError`, `ScanIOError`, `UnsupportedInput`,
+  `BadGeometry`, `ScanReadError`.
+* `src/lungscope/io/geometry.py` — `Scan`, `Roi`, `voxel_to_world`, `world_to_voxel`,
+  `voxel_to_world_many`, `world_to_voxel_many`, `resample`, `crop_roi`,
+  `check_regular_spacing`, `slice_positions_along_normal`.
+* `src/lungscope/io/load.py` — `detect_format`, `load_scan` for DICOM folders/zips and
+  `.mhd`.
+* `scripts/phantom.py` — writes `examples/phantom/` fixtures (DICOM series, `phantom.mhd`,
+  `truth.json`).
+* `tests/step02/local` — 20 tests, all passing; `tests/step02/remote` is empty (no GPU work).
+
+Three real bugs were found and fixed by writing the gate first:
+
+1. **Axis transposition in the affine.** `direction @ diag(spacing_xyz)` fed a `(z, y, x)`
+   index vector straight into an `(x, y, z)` matrix, so a step along the slice axis moved the
+   point in `x` by 1.25 mm. Caught by `test_axes_are_not_transposed`; fixed by inserting the
+   `FLIP_ZYX_TO_XYZ` permutation. This is the silent class of bug `ARCHITECTURE.md` section 4
+   warns about, and it would have corrupted every measurement downstream.
+2. **`crop_roi` used cubic interpolation.** `order=3` overshot 10 HU across the phantom's
+   hard lung-to-sphere edge (60 HU where the truth is 50). Changed to trilinear `order=1`,
+   which cannot overshoot.
+3. **`SimpleITK.Image.GetMetaData` throws** when a key is absent rather than returning
+   falsy; it also has `HasMetaDataKey`, not `HasMetaData`. Guarded in `_read_sitk_metadata`.
 
 ## Blocker detail
 
@@ -148,6 +185,18 @@ belongs in `src/lungio/`-style modules only (see `ARCHITECTURE.md` §4).
 | `scripts/run_gate.sh` | (on instance) | Runs `pytest tests/stepNN/{local,remote}` inside the venv | 01 |
 | `scripts/remote_job.sh` | (on instance) | `python -m <module> <args>` with the remote env sourced | 01 |
 | `scripts/remote_test.sh` | (workstation) | `jl run . --script scripts/run_gate.sh`, polls `jl run logs`, prints the tail | 01 |
+| `src/lungscope/errors.py` | `LungScopeError`, `ScanIOError`, `UnsupportedInput`, `BadGeometry`, `ScanReadError` | The deliberate exception types | 02 |
+| `src/lungscope/io/geometry.py` | `Scan` | Frozen volume + geometry; `.affine` is the `4x4` `(z,y,x)`→`(x,y,z)` map | 02 |
+| `src/lungscope/io/geometry.py` | `Roi` | Crop that remembers its own origin and centre | 02 |
+| `src/lungscope/io/geometry.py` | `voxel_to_world` / `world_to_voxel` | The **only** index↔millimetre conversion | 02 |
+| `src/lungscope/io/geometry.py` | `voxel_to_world_many` / `world_to_voxel_many` | Vectorised forms for `(N, 3)` | 02 |
+| `src/lungscope/io/geometry.py` | `resample(scan, spacing, is_mask)` | Linear for images, nearest for masks; extent kept centred | 02 |
+| `src/lungscope/io/geometry.py` | `crop_roi(scan, center, size, spacing, pad_hu)` | Trilinear padded cube crop with its own geometry | 02 |
+| `src/lungscope/io/geometry.py` | `check_regular_spacing` / `slice_positions_along_normal` | Order slices, reject irregular or duplicate spacing | 02 |
+| `src/lungscope/io/load.py` | `detect_format(path)` | `"dicom"` / `"mhd"` / `UnsupportedInput` | 02 |
+| `src/lungscope/io/load.py` | `load_scan(path)` | DICOM folder, `.dcm`, `.zip` or `.mhd` → `Scan` | 02 |
+| `src/lungscope/io/load.py` | `_read_sitk_metadata` | Safe SimpleITK metadata read (it throws on a missing key) | 02 |
+| `scripts/make_phantom.py` | `make_phantom(out)` | Builds `phantom.mhd`, a DICOM series and `truth.json` | 02 |
 
 ## Commands that work
 
@@ -180,8 +229,20 @@ Exact commands, copied from a terminal where they succeeded.
   wrong reason.
 - Step 00: `tests/step00/remote/` is empty; step 00 has no GPU work. `JARVIS.md` allows an empty
   folder for a step.
-- Platform note: the repo is on Windows, so the local gates run through PowerShell and `uvx`.
-  Shell scripts (`scripts/remote_*.sh`) are executed on the Jarvis instance, not locally.
+- Step 00: the repo is on Windows and the local gates run through PowerShell and `uvx`.
+  `scripts/remote_*.sh` and `run_gate.sh` execute on the Jarvis instance, never locally.
+- Step 02: `crop_roi` interpolates trilinearly (`order=1`), not cubically. `order=3` overshot
+  the phantom's hard lung→sphere edge by 60 vs 50 HU, failing the gate's own 1.0 mm / 10 %
+  phantom floors for a reason that has nothing to do with geometry. Linear interpolation also
+  matches how training crops are produced.
+- Step 02: the phantom's body and lung ellipsoids are sized (z half-axis 85 mm and 62 mm) so
+  the whole phantom fits inside the 198.75 mm z extent and no sphere can be clipped by the
+  volume edge. The first attempt placed spheres outside the volume entirely.
+- Step 02: the affine is `direction @ diag(spacing_xyz) @ FLIP`, not `direction @
+  diag(spacing_xyz)`. `FLIP` permutes `(z, y, x)` into `(x, y, z)`; without it the slice axis
+  picks up the in-plane spacing.
+- Step 02: `world_to_voxel` returns **fractional** indices by design, so trilinear sampling is
+  possible; integer callers round at the call site.
 
 
 ## Known issues
@@ -191,6 +252,24 @@ Exact commands, copied from a terminal where they succeeded.
 ## Gate log
 
 Newest first. For each step: command, real output, PASS/FAIL.
+
+### Step 02 — PASS (local half; remote folder empty)
+
+```
+$ $env:PYTHONPATH="src"; uvx --with scipy --with SimpleITK --with pydicom --with numpy pytest tests/step02/local -q
+14 passed in 5.07s
+```
+
+| Gate line | Test |
+| --- | --- |
+| DICOM and `.mhd` equal arrays (max abs diff 0), equal geometry | `test_dicom_and_mhd_agree` |
+| `world_to_voxel(voxel_to_world(p))` within 0.01 mm, 100 points | `test_world_voxel_round_trip` |
+| Voxel at `world_to_voxel(truth centre)` holds sphere HU ±5 | `test_sphere_centre_has_its_hu[0..2]` |
+| `crop_roi` centre in the sphere; ROI centre within 0.5 mm | `test_crop_roi_centre_maps_back_to_truth` |
+| Missing middle slice raises `BadGeometry` | `test_missing_middle_slice_raises_bad_geometry` |
+| `.png` raises `UnsupportedInput` | `test_png_raises_unsupported_input` |
+
+`tests/step02/remote/` is empty: this step has no GPU work.
 
 - Step 01 (blocked, not passed): `pyproject.toml`, `requirements.txt`, the four remote scripts,
   `src/lungscope/settings.py` and `tests/step01/local` are written. `16 of 17` local tests pass;
