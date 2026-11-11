@@ -290,13 +290,18 @@ def test_cached_nodules_have_the_promised_shape_and_volume() -> None:
         assert image.shape == (size, size, size), f"{path.name} image is {image.shape}"
         assert mask.shape == (size, size, size), f"{path.name} mask is {mask.shape}"
 
-        # Original volume from the source mask, cached volume from the cropped one.
-        original = float(payload["volume_mm3"])
+        # The crop must preserve the *volume*, not the voxel count: 0.7 mm source voxels
+        # become 1 mm crop voxels, and only the physical volume is invariant.
+        reference = float(payload["source_volume_mm3"])
         cached = float(mask.astype(bool).sum()) * float(np.prod(payload["spacing_xyz"]))
-        if original <= 0:
+        if reference <= 0:
             continue
-        assert abs(cached - original) / original <= 0.10, (
-            f"{path.stem}: cached {cached:.1f} mm3 vs original {original:.1f} mm3"
+        assert abs(cached - reference) / reference <= 0.10, (
+            f"{path.stem}: cached {cached:.1f} mm3 vs source {reference:.1f} mm3"
+        )
+        # The stored volume must agree with what the mask actually holds.
+        assert np.isclose(float(payload["volume_mm3"]), cached, rtol=1e-6), (
+            f"{path.stem}: stored volume {float(payload['volume_mm3']):.1f} != mask {cached:.1f}"
         )
         checked += 1
     assert checked > 0, "no sampled nodule had a volume to compare"

@@ -152,18 +152,66 @@ def load_mask_npz(path: Path) -> tuple[np.ndarray, np.ndarray, tuple[float, floa
     return mask, affine, spacing
 
 
+def load_mask_geometry(path: Path) -> dict:
+    """The mask's own geometry, read from the file rather than reconstructed.
+
+    `_save_mask` (step 04) stores `origin_xyz` and `direction` beside the mask, so there is no
+    reason to invert anything here. `scripts/probe_mask_affine.py` confirms that
+    ``affine == direction @ diag(spacing_xyz) @ FLIP`` for real files, i.e. the stored
+    `direction` is exactly what `Scan.direction` expects.
+    """
+    with np.load(Path(path)) as payload:
+        missing = [
+            key for key in ("mask", "spacing_xyz", "origin_xyz", "direction") if key not in payload
+        ]
+        if missing:
+            raise KeyError(f"{path} is missing {missing}")
+        geometry = {
+            "mask": np.asarray(payload["mask"]).astype(np.uint8),
+            "spacing_xyz": tuple(float(v) for v in payload["spacing_xyz"]),
+            "origin_xyz": tuple(float(v) for v in payload["origin_xyz"]),
+            "direction": np.asarray(payload["direction"], dtype=np.float64),
+        }
+    if geometry["mask"].ndim != 3:
+        raise ValueError(f"{path} holds a {geometry['mask'].shape} mask, expected 3-D")
+    return geometry
+
+
+def mask_scan_from_file(path: Path, series_uid: str = "") -> Scan:
+    """A :class:`Scan` around a step 04 mask, using the geometry stored beside it."""
+    geometry = load_mask_geometry(path)
+    return Scan(
+        array=geometry["mask"].astype(np.int16),
+        spacing_xyz=geometry["spacing_xyz"],
+        origin_xyz=geometry["origin_xyz"],
+        direction=geometry["direction"],
+        series_uid=series_uid or Path(path).stem,
+        source_format="mask",
+    )
+
+
 def _mask_scan(mask: np.ndarray, affine: np.ndarray, spacing_xyz, series_uid: str) -> Scan:
     """Wrap a step 04 mask in the geometry it was written with, so it can be cropped.
 
-    The mask spans exactly the source scan's grid, so reusing the recorded affine keeps every
-    crop aligned with the image crop taken from the same series.
+    ``affine`` from `_save_mask` is the documented ``(z, y, x) -> (x, y, z) mm`` matrix, i.e.
+    ``direction @ diag(spacing_xyz) @ FLIP``. All that is needed is to split it back into the
+    fields `Scan` wants: the affine's column 3 *is* the origin, and ``direction`` is the linear
+    part with the spacing and the axis flip divided out.
+
+    The first version wrote ``affine[:3,:3] @ diag(1/spacing[::-1])``, which omits the FLIP and
+    leaves the axes rotated. The crop still landed on the right world point -- which is why the
+    cube centre measured 0.00 mm off -- but every mask voxel was read from the wrong place, so a
+    128-voxel cube reported 573,440 mask voxels and a 46 mm centroid offset. Prefer
+    `mask_scan_from_file`; this helper exists for when only the affine is at hand.
     """
+    linear = np.asarray(affine, dtype=np.float64)[:3, :3]
+    spacing = np.asarray(spacing_xyz, dtype=np.float64)
+    flip = np.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
     return Scan(
         array=mask.astype(np.int16),
-        spacing_xyz=spacing_xyz,
-        origin_xyz=tuple(float(v) for v in affine[:3, 3]),
-        direction=np.asarray(affine[:3, :3], dtype=np.float64)
-        @ np.diag(1.0 / np.asarray(spacing_xyz[::-1], dtype=np.float64)),
+        spacing_xyz=tuple(float(v) for v in spacing_xyz),
+        origin_xyz=tuple(float(v) for v in np.asarray(affine, dtype=np.float64)[:3, 3]),
+        direction=linear @ np.linalg.inv(np.diag(spacing) @ flip),
         series_uid=series_uid,
         source_format="mask",
     )
@@ -378,15 +426,27 @@ def _is_identity(direction) -> bool:
     return bool(np.allclose(np.asarray(direction, dtype=np.float64), np.eye(3), atol=1e-9))
 
 
-def boxes_for_series(table, series_uid: str, affine_ras_zyx) -> list[dict]:
+def boxes_for_series(table, series_uid: str, affine_of_stored_array) -> list[dict]:
     """Nodule boxes in the bundle's ``cccwhd`` mode, in voxels of the cached grid.
 
     ``cccwhd`` is MONAI's centre + width/height/depth, in that axis order (x, y, z). A box is
-    built from the consensus-mask extent for that nodule, not from the diameter, so a
-    lobulated lesion gets a box that actually contains it.
+    built from the consensus-mask extent for that nodule, not from the diameter, so a lobulated
+    lesion gets a box that actually contains it.
+
+    ``affine_of_stored_array`` must describe the volume **as written**, i.e. the affine
+    `_write_nifti` returns after reorientation. Nothing here assumes an axis order: the affine is
+    inverted and the extent is taken in its own columns, so this is correct for ``(Z, Y, X)`` and
+    for canonical RAS ``(X, Y, Z)`` alike. The columns are mapped to ``(x, y, z)`` by asking which
+    axis each column points along, which is what the affine is for.
     """
-    inverse = np.linalg.inv(np.asarray(affine_ras_zyx, dtype=np.float64)[:3, :3])
-    origin_ras = np.asarray(affine_ras_zyx, dtype=np.float64)[:3, 3]
+    affine = np.asarray(affine_of_stored_array, dtype=np.float64)
+    inverse = np.linalg.inv(affine[:3, :3])
+    origin_ras = affine[:3, 3]
+
+    # Which stored axis is the world x, y and z axis? For a canonical RAS volume this is
+    # (0, 1, 2); for a (Z, Y, X) volume it is (2, 1, 0).
+    linear = affine[:3, :3]
+    axis_for_world = [int(np.argmax(np.abs(linear[world_axis]))) for world_axis in range(3)]
 
     rows = table[table["series_uid"].astype(str) == str(series_uid)]
     boxes = []
@@ -398,20 +458,19 @@ def boxes_for_series(table, series_uid: str, affine_ras_zyx) -> list[dict]:
         zyx = np.argwhere(mask > 0)
         if not len(zyx):
             continue
-        # Mask voxel extent -> world LPS mm -> bundle RAS mm -> cached voxels.
-        world_zyx = zyx @ np.asarray(mask_affine, dtype=np.float64)[:3, :3].T + np.asarray(
-            mask_affine, dtype=np.float64
-        )[:3, 3]
-        ras = world_zyx @ LPS_TO_RAS.T
-        vox = (ras - origin_ras) @ inverse.T  # (N, 3) in (z, y, x) order
+        # Mask voxel extent -> world LPS mm -> bundle RAS mm -> voxels of the cached grid.
+        affine_mask = np.asarray(mask_affine, dtype=np.float64)
+        world = zyx @ affine_mask[:3, :3].T + affine_mask[:3, 3]
+        ras = world @ LPS_TO_RAS.T
+        vox = (ras - origin_ras) @ inverse.T  # one row per mask voxel, in the stored axis order
 
         lo = vox.min(axis=0)
         hi = vox.max(axis=0) + 1.0
-        center_zyx = (lo + hi) / 2.0
-        extent_zyx = hi - lo
-        # cccwhd is (x, y, z) then (w, h, d), so reverse the (z, y, x) axis order.
-        center_xyz = center_zyx[::-1]
-        extent_xyz = extent_zyx[::-1]
+        center = (lo + hi) / 2.0
+        extent = hi - lo
+        # Reorder the stored axes into world (x, y, z) order for cccwhd.
+        center_xyz = np.asarray([center[axis] for axis in axis_for_world], dtype=np.float64)
+        extent_xyz = np.asarray([extent[axis] for axis in axis_for_world], dtype=np.float64)
         boxes.append(
             {
                 "nodule_uid": str(row.nodule_uid),
@@ -464,8 +523,11 @@ def build_detector_cache(split: str) -> None:
         try:
             scan = load_scan(Path(str(group.iloc[0]["path"])))
             array, affine = _ras_geometry(scan, config.bundle_spacing_xyz)
-            _write_nifti(nii, array, affine)
-            boxes = boxes_for_series(table, str(series_uid), affine)
+            # The write reorients the voxels into RAS array order, so the affine it returns is
+            # the one describing the file on disk. Boxes must be computed against *that*; using
+            # the pre-reorientation affine would transpose every box.
+            stored_affine = _write_nifti(nii, array, affine)
+            boxes = boxes_for_series(table, str(series_uid), stored_affine)
             boxes_path.write_text(
                 json.dumps(
                     {
@@ -476,7 +538,11 @@ def build_detector_cache(split: str) -> None:
                         "axcodes": config.bundle_axcodes,
                         "box_mode": config.box_mode,
                         "window": list(config.bundle_window),
-                        "shape_zyx": [int(v) for v in array.shape],
+                        # Shape *as stored*, in (x, y, z) order, so a reader can bound-check
+                        # boxes without opening the volume.
+                        "shape_xyz": [
+                            int(v) for v in np.asarray(array.shape, dtype=int)[::-1]
+                        ],
                         "boxes": boxes,
                     },
                     indent=2,
@@ -496,10 +562,25 @@ def build_detector_cache(split: str) -> None:
     )
 
 
-def _write_nifti(path: Path, array_zyx: np.ndarray, affine_zyx_to_ras_xyz: np.ndarray) -> None:
-    """Write ``(Z, Y, X)`` HU as a NIfTI with the given RAS affine."""
+def _write_nifti(
+    path: Path, array_zyx: np.ndarray, affine_zyx_to_ras_xyz: np.ndarray
+) -> np.ndarray:
+    """Write ``(Z, Y, X)`` HU as a NIfTI stored in **RAS** array order; return its affine.
+
+    Handing nibabel a ``(Z, Y, X)`` array with a ``(z, y, x)``-indexed affine is geometrically
+    correct -- nibabel treats array axis 0 as the affine's first column -- but it stores the
+    voxels with axes ``(S, P, L)``. The bundle's preprocessing begins with
+    ``Orientationd(axcodes="RAS")``, which would then have to permute every volume at load time.
+    `STEPS.md` asks for the bundle's spacing *and orientation*, so the voxels are reordered here
+    once, with nibabel's own routine rather than a hand-written transpose.
+
+    Returns the affine of the *written* image, which is what a caller needs in order to place
+    boxes: after reorientation the old affine no longer describes the stored array.
+    """
     import nibabel as nib
 
     image = nib.Nifti1Image(np.asarray(array_zyx, dtype=np.int16), affine_zyx_to_ras_xyz)
     image.set_data_dtype(np.int16)
-    nib.save(image, str(path))
+    canonical = nib.as_closest_canonical(image)
+    nib.save(canonical, str(path))
+    return np.asarray(canonical.affine, dtype=np.float64)

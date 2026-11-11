@@ -1,0 +1,189 @@
+# Every number augmentation depends on, in one file.
+#
+# `STEPS.md` step 08: put the recipes and K in `configs/augment.yaml`. `ARCHITECTURE.md`
+# section 5.5 fixes the transforms and their limits; nothing here may be repeated in Python.
+# `lungscope.augment.get_augment_config()` is the only reader.
+#
+# Two consumers, one source of numbers:
+#   * `lungscope.augment.online`  builds MONAI `Compose` pipelines for training;
+#   * `lungscope.augment.offline` writes augmented samples to `data/augmented/<recipe>/`.
+# If the two disagreed, a model trained on the offline set would see a different distribution
+# from the same recipe applied online, and the step-10 three-recipe comparison would measure
+# that difference instead of the augmentations.
+#
+# Structure: `transforms` holds every parameter exactly once. `groups` list which transforms
+# belong together. `recipes` say how a recipe uses those groups. `intensity_profiles` override
+# a subset of parameters for a model that must keep intensity changes mild.
+
+config_version: 1
+
+# ---- defaults ------------------------------------------------------------------
+defaults:
+  # K, the number of augmented samples per training nodule (ARCHITECTURE.md 5.5).
+  k: 4
+  # One seed for the whole set. Each sample's generator is derived from this seed, the nodule
+  # uid and k, so `generate_augmented_set` is reproducible without storing a seed per sample.
+  seed: 17
+  # Crops are the step 06 nodule cube: 128 mm at 1 mm, so a nodule keeps its whole margin.
+  size_vox: 128
+  spacing_xyz: [ 1.0, 1.0, 1.0 ]
+  # Padding outside the source volume, in HU. Same value as preprocess.yaml's nodule_crop.
+  pad_hu: -1000
+
+# ---- every transform, once -----------------------------------------------------
+transforms:
+  # Geometric transforms act on image and mask with the same matrix, never on one alone.
+  # MONAI's dictionary transforms do that by construction (`keys=["image", "mask"]`); the
+  # offline path builds a single affine matrix and evaluates it twice.
+  flip:
+    # CT has no canonical handedness for a nodule-centred cube, so all three axes are fair;
+    # 1.0 means the flip always fires, 0.0 never.
+    prob_z: 0.5
+    prob_y: 0.5
+    prob_x: 0.5
+
+  rotation:
+    # Axial (in-plane) rotation about the z axis. MONAI's `RandAffined` `rotate_range` takes
+    # radians; the YAML stays in degrees because that is what ARCHITECTURE.md states.
+    max_deg: 15.0
+    prob: 0.75
+
+  zoom:
+    # Isotropic magnification about the crop centre. Below 1 shrinks the nodule.
+    min: 0.9
+    max: 1.1
+    prob: 0.75
+
+  translation:
+    # Small translation, in voxels of the isotropic 1 mm crop grid.
+    max_vox: 5.0
+    prob: 0.5
+
+  elastic:
+    # Mild elastic deformation. Offline only: MONAI's elastic is expensive per sample, and the
+    # offline set already carries it, so the online recipes leave it out (see `groups`).
+    prob: 0.25
+    sigma_vox: 2.0
+    magnitude_vox: 2.0
+
+  noise:
+    prob: 0.5
+    std_hu: 12.0
+
+  blur:
+    prob: 0.4
+    sigma_vox_min: 0.6
+    sigma_vox_max: 1.2
+
+  hu_shift:
+    # ARCHITECTURE.md 5.5: HU shift <= +/-20. Applied last, so it is not undone by the
+    # re-anchoring that keeps `int` and `acq` samples at the source's mean attenuation.
+    prob: 0.5
+    max_hu: 20.0
+
+  contrast:
+    # `x -> mean + (x - mean) * factor`, which leaves the mean HU of any region unchanged.
+    prob: 0.4
+    min_factor: 0.95
+    max_factor: 1.05
+
+  thick_slice:
+    # Simulated acquisition: the volume is down-sampled along z to this slice thickness and
+    # brought back to the crop grid, so image and mask stay registered.
+    prob: 0.7
+    thickness_mm: 2.5
+
+  kernel:
+    # Reconstruction kernel: smoother (Gaussian) or sharper (unsharp mask).
+    prob: 0.6
+    modes: [ smooth, sharp ]
+    sigma_vox_min: 0.6
+    sigma_vox_max: 1.2
+    # `sharp`: `x + sharp_amount * (x - blur(x))`.
+    sharp_amount: 0.5
+
+# ---- the groups a recipe draws from ---------------------------------------------
+groups:
+  geometric: [ flip, rotation, zoom, translation ]
+  intensity: [ noise, blur, hu_shift, contrast ]
+  acquisition: [ thick_slice, kernel ]
+  geometric_elastic: [ flip, rotation, zoom, translation, elastic ]
+
+# ---- recipes --------------------------------------------------------------------
+# `STEPS.md` step 08 / ARCHITECTURE.md 5.5.
+#   all:    every member of each named group is available, each with its own probability;
+#   one_of: exactly one member of each named group is drawn and applied.
+# So `mix` takes one transform from each of geo/int/acq, which is what 5.5 asks for, while
+# `geo` and `int` apply every member of their group.
+recipes:
+  none: { all: [] }
+  geo: { all: [ geometric_elastic ] }
+  int: { all: [ intensity ] }
+  acq: { all: [ acquisition ] }
+  mix: { one_of: [ geometric, intensity, acquisition ] }
+
+# ---- online pipelines -----------------------------------------------------------
+# `train/detector.py`, `train/segmenter.py` and `train/classifier.py` call
+# `get_train_transforms(model_name, recipe)`. The members below are exactly the online list in
+# ARCHITECTURE.md 5.5: flips, rotation, zoom, translation, noise, blur, HU shift. Elastic,
+# contrast and the acquisition simulation are offline only.
+online:
+  # One profile per model. The classifier's absolute HU is a label signal, so 5.5 keeps its
+  # intensity changes mild.
+  profile:
+    detector: default
+    segmenter: default
+    classifier: classifier
+  transforms: [ flip, rotation, zoom, translation, noise, blur, hu_shift ]
+
+# ---- intensity profiles ----------------------------------------------------------
+# A profile overrides the parameters of the transforms it names; everything else comes from
+# `transforms` above. That is why the classifier's numbers appear once, here, and nowhere in
+# Python.
+intensity_profiles:
+  default: {}
+  classifier:
+    noise:
+      prob: 0.3
+      std_hu: 5.0
+    blur:
+      prob: 0.3
+      sigma_vox_min: 0.5
+      sigma_vox_max: 0.8
+    hu_shift:
+      prob: 0.3
+      max_hu: 8.0
+    contrast:
+      prob: 0.3
+      min_factor: 0.98
+      max_factor: 1.02
+
+# ---- on-disk layout --------------------------------------------------------------
+output:
+  # Relative to the data directory: `<data>/augmented/<recipe>/<nodule_uid>_<k>/`.
+  root: augmented
+  image_name: image.mhd
+  xml_name: annotation.xml
+  meta_name: meta.json
+  index_name: index.parquet
+  # Written as int16 HU. SimpleITK writes the pixels to `image.zraw` because compression is on.
+  dtype: int16
+  # SimpleITK's MetaImage compression level (0-9, higher is smaller and slower).
+  compression_level: 7
+
+# ---- the mechanism's own numbers -------------------------------------------------
+# Not augmentation parameters: these are how the warp and the re-anchoring are implemented.
+# They live here for the same reason as everything above -- so the value used offline and the
+# value used online cannot drift -- and so a change is one edit with a recorded old value.
+mechanism:
+  # A mask voxel becomes mask when its warped value exceeds this. Linear interpolation plus a
+  # threshold is what keeps the mask sub-voxel; nearest neighbour would move a 10 mm sphere's
+  # diameter in whole-voxel jumps (see `augment.online`'s module docstring).
+  mask_threshold: 0.5
+  # The re-anchoring that keeps `int` and `acq` within the 30 HU budget: the correction is
+  # spread through a Gaussian of this sigma, in voxels of the crop, so the lesion edge does not
+  # acquire a step that no scanner produces.
+  reanchor_sigma_vox: 4.0
+  # Two passes: the first lands on the target exactly (the step is divided by the mask's mean
+  # weight), the second re-measures because the acquisition simulation can move the mask.
+  reanchor_iterations: 2

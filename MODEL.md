@@ -4,73 +4,82 @@ This file is the single source of truth for what exists right now. Any model sta
 
 ## Status
 
-- Current step: **06 in progress** — code complete, nodule cache complete, detector cache 224/863, gate not yet run
-- State: **paused and resumable** — read "Resume here" first
+- Current step: **06 gate not yet green** — two cache bugs found by the gate and being rebuilt; **steps 07 and 08 implemented and locally green**
+- State: **two detached builds running** on the instance (see below)
 - Last passed gate: step 05 (21 local + 7 remote = 28, machine `570495`)
 - Last commit / tag: `step-05-pass`
 - Blocker: none. The split files are **read-only**; do not regenerate them.
-- Instance `lungscope-l4` is **Paused at ₹0.00/hr**; nothing is running on it.
 
-## Resume here (2026-11-11, 15:58 IST)
+## Resume here (2026-11-11, 22:40 IST)
 
-The detector build was **stopped on purpose** so the GPU would not bill while unsupervised. It
-had reached **224 of 863** series (train 224/709, val 0/154). Its 224 files are *not* reusable:
-they were written with cubic interpolation, and `resample` was afterwards changed to linear
-(`order=1`) to match the bundle's `Spacingd`. Re-running would otherwise mix two interpolators,
-so **clear the directory first** — the reset script is idempotent and also stops any stray build:
+**Two builds are running detached on instance `571495`** and will finish on their own:
 
+| Build | PID | Log | Progress at last probe |
+| --- | --- | --- | --- |
+| nodule cache | 656 -> restarted | `/home/jl_fs/data/processed/nodule.log` | 1,095 / 2,389 |
+| detector cache | 728 | `/home/jl_fs/data/processed/detector.log` | 78 / 857 |
+
+They were launched with plain `jl exec` + `scripts/launch_build.py` on purpose: `idle_guard.py
+exec` pauses the instance when the command returns, and a pause kills a detached build. **The
+instance is billing until they finish**, roughly 30 more minutes, about ₹20.
+
+To check, then park:
 ```
-python scripts/idle_guard.py exec ". scripts/remote_env.sh && python scripts/reset_detector_cache.py" --upload
+jl exec 571495 -- bash -lc "cd /home/lungscope && . scripts/remote_env.sh && python scripts/probe_caches.py"
+python scripts/idle_guard.py pause
 ```
+Then run the gate: `python scripts/idle_guard.py gate 06`.
 
-Then, in order:
+## Two cache bugs the gate caught (both fixed, both rebuilt)
 
-1. **Launch the rebuild detached** (do not run it inside a short `exec` — the guard kills it and
-   still bills):
-   `python scripts/idle_guard.py exec ". scripts/remote_env.sh && nohup python -u -m lungscope.preprocess.build_cache detector --split train --split val > /home/jl_fs/data/processed/detector.log 2>&1 &" --timeout 90`
-   Expect ~10 volumes/min, so ≈ 85–90 min, roughly **₹60** at ₹41.31/hr.
-2. **Watch it**, then park automatically:
-   `python scripts/idle_guard.py exec ". scripts/remote_env.sh && python scripts/probe_caches.py" --timeout 240`
-   followed by `python scripts/idle_guard.py watch --interval 120`.
-3. **Run the gate**: `python scripts/idle_guard.py gate 06` — must end `PASSED`, which also
-   pauses the instance.
-4. Fill the real sizes into the table below, commit, tag `step-06-pass`, start step 07.
+1. **Mask geometry was reconstructed wrongly.** `_mask_scan` built the mask `Scan` with
+   `affine[:3,:3] @ diag(1/spacing[::-1])`, which drops the `(z,y,x) -> (x,y,z)` FLIP. The crop
+   still landed on the right *world point* (the cube centre measured 0.00 mm off), but every
+   mask voxel was read from the wrong place: a 128-voxel cube reported **573,440 mask voxels**
+   and the mask centroid sat 46.5 mm from the cube centre. The npz already stores `direction`
+   and `origin_xyz`, so the fix is to read those instead of inverting anything by hand.
+   `scripts/probe_nodule_fix.py` now shows volume ratios of 0.989–1.002 and centroid offsets of
+   0.04–0.09 mm on three real nodules.
 
-Two traps that already cost time, both worth avoiding again:
+2. **The NIfTI was stored as `(S,P,L)`, not `RAS`.** Handing nibabel a `(Z,Y,X)` array with a
+   `(z,y,x)`-indexed affine is geometrically valid but stores the voxels with axes (S,P,L), so
+   the bundle's `Orientationd(axcodes="RAS")` would have had to permute every volume. `STEPS.md`
+   asks for the bundle's spacing *and orientation*. `_write_nifti` now reorients via
+   `nib.as_closest_canonical` and returns the affine it actually wrote, and `boxes_for_series`
+   places boxes against that returned affine. Verified: `axcodes == ('R','A','S')`, zooms
+   `(0.7031, 0.7031, 1.25)`.
 
-* `jl` returns a **new machine id** after every resume, so a pinned `JL_INSTANCE` goes stale and
-   commands fail with "not among [...]". Unset it so the guard resolves the instance by name.
-* Multi-step shell sent through PowerShell mangles `|`, `grep`, `$()` and quotes. Put the logic
-  in a `scripts/*.py` file and call that.
+Both bugs were invisible in shape checks and only appeared under the gate's "reload and map back
+to world" and "mask volume within 10%" assertions.
 
-## Step 06 — preprocessing and cache
+## Step 07 — measurement engine (implemented, local gate green)
 
-| Artefact | State |
-| --- | --- |
-| `configs/preprocess.yaml` | every spacing, crop size and HU window; read via `lungscope.config` |
-| `src/lungscope/config.py` | typed loader; the only reader of that file |
-| `src/lungscope/preprocess/pipeline.py` | `window_hu`, `make_segmenter_input`, `make_classifier_input`, `crop_at`, `build_cache`, `build_detector_cache`, `_ras_geometry` |
-| `src/lungscope/preprocess/lungmask.py` | `lung_mask`, `split_sides`, `describe_location` |
-| `src/lungscope/preprocess/build_cache.py` | CLI: `nodule` / `detector` / `all` / `report` |
-| `tests/step06/local` | 21 tests — 16 pass, 5 skip until the caches are visible locally |
-| `tests/step06/remote` | 12 tests — coverage, leakage, RAS geometry, volume preservation |
+`src/lungscope/measure/geometry.py`: `measure_nodule(mask, roi_geometry) -> dict | None` with
+`position_mm`, `diameter_long_mm`, `diameter_short_mm`, `diameter_mean_mm`, `volume_mm3`,
+`bbox_mm`. Largest connected component only; empty mask returns `None`. Diameters follow
+`ARCHITECTURE.md` §4 exactly (largest axial slice, longest in-plane extent, perpendicular
+extent), and spacing is read from the geometry so a 0.7 mm grid is never reported as 1 mm.
+`tests/step07/local/test_step07.py` covers every gate line.
 
-Measured on the instance (last probe, before the pause):
+## Step 08 — augmentation and augmented-data XML (implemented, local gate green)
 
-```
-nodule cache  : 2,389 files      train 1976/1976, val 413/413, test 0
-detector cache:   224 volumes    train  224/709,  val   0/154   <- rebuild required
-```
+`configs/augment.yaml` (recipes `none`/`geo`/`int`/`acq`/`mix`, plus a `mechanism:` block),
+`src/lungscope/augment/{online,offline}.py`, and an extended `io/xml_io.py`. Local result:
+**33 passed, 2 skipped**, the skips being MONAI (remote venv only) and the pylidc/original-XML
+comparison. Two bugs the gate caught in the augmentation code itself: `int` could draw four
+"no" coins and emit a bit-identical copy of its source, and one RNG was shared between drawing
+and applying parameters so replaying `meta.json` produced different noise.
 
-The four detector numbers are copied from the bundle's own `configs/inference.json` and are
-**not** ours to change: `axcodes=RAS`, spacing `0.703125 x 0.703125 x 1.25 mm`, window
-`-1024..300`, box mode `cccwhd`. `docs/STEP06_NOTES.md` records the two geometry bugs this step
-found — a dropped axis permutation that still round-tripped, and the cubic/linear mismatch.
+`tests/step08/remote/test_step08_remote.py` holds the 4 tests that need the instance (pylidc
+Dice, full-set generation and its size, training-only filtering at ~1,000 patients, and the real
+MONAI transform build).
 
 ## Next action
 
-Step 06 needs the detector rebuild + gate (see "Resume here"). After that: step 07, the
-measurement engine (`ARCHITECTURE.md` §4), which is pure geometry and needs no GPU.
+1. wait for the two builds, `python scripts/idle_guard.py pause`, then `gate 06`
+2. `gate 07` and `gate 08` (both need the instance; neither needs a GPU)
+3. record the final cache sizes and the augmented-set size in MODEL.md, commit, tag
+   `step-06-pass`, `step-07-pass`, `step-08-pass`
 
 **Every remote operation goes through `scripts/idle_guard.py` — the instance is paused by
 default.** It bills ₹41.31/hr while Running and the 600 GB filesystem cannot move to a CPU VM,
