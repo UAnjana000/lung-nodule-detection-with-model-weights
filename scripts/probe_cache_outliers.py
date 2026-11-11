@@ -49,7 +49,8 @@ def main() -> int:
 
         offset = float(np.linalg.norm(np.argwhere(mask).mean(axis=0) - cube_mid))
         offsets.append(offset)
-        reference = float(payload["source_volume_mm3"])
+        # The table's own volume, since these cubes predate the `source_volume_mm3` key.
+        reference = float(rows.loc[uid, "volume_mm3"])
         cached = float(mask.sum()) * float(np.prod(payload["spacing_xyz"]))
         ratio = cached / reference if reference > 0 else float("nan")
         if np.isfinite(ratio):

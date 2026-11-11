@@ -257,43 +257,50 @@ def build_cache(split: str) -> None:
             skipped += len(group)
             continue
 
-        mask_path = Path(str(group.iloc[0].mask_path))
-        if not mask_path.is_file():
-            failed += len(pending)
-            continue
         try:
-            scan = load_scan(_series_path(str(series_uid)))
+            scan = load_scan(Path(str(_series_path(str(series_uid)))))
         except Exception:  # noqa: BLE001 - a bad series must not stop the run
             failed += len(pending)
             continue
 
-        mask, affine, mask_spacing = load_mask_npz(mask_path)
-        mask_scan = _mask_scan(mask, affine, mask_spacing, series_uid)
-
         for row in pending:
-            center = (
-                float(row.center_x_mm),
-                float(row.center_y_mm),
-                float(row.center_z_mm),
-            )
-            image_roi = crop_at(
-                scan, center, config.nodule_size_vox, config.nodule_spacing_xyz
-            )
-            mask_roi = crop_at(
-                mask_scan,
-                center,
-                config.nodule_size_vox,
-                config.nodule_spacing_xyz,
-                is_mask=True,
-            )
-            _write_nodule(
-                nodule_cache_path(row.nodule_uid),
-                image_roi,
-                mask_roi,
-                row,
-                split,
-                compress_level=config.compress_level,
-            )
+            # Each nodule has its *own* mask file. Reading one mask per series and reusing it --
+            # which the first version did via `group.iloc[0]` -- crops the wrong lesion for every
+            # nodule after the first: 579 series hold 2,348 nodules, so 802 cubes came out empty.
+            mask_path = Path(str(row.mask_path))
+            if not mask_path.is_file():
+                failed += 1
+                continue
+            try:
+                mask, affine, mask_spacing = load_mask_npz(mask_path)
+                mask_scan = _mask_scan(mask, affine, mask_spacing, str(series_uid))
+                center = (
+                    float(row.center_x_mm),
+                    float(row.center_y_mm),
+                    float(row.center_z_mm),
+                )
+                image_roi = crop_at(
+                    scan, center, config.nodule_size_vox, config.nodule_spacing_xyz
+                )
+                mask_roi = crop_at(
+                    mask_scan,
+                    center,
+                    config.nodule_size_vox,
+                    config.nodule_spacing_xyz,
+                    is_mask=True,
+                )
+                _write_nodule(
+                    nodule_cache_path(row.nodule_uid),
+                    image_roi,
+                    mask_roi,
+                    row,
+                    split,
+                    compress_level=config.compress_level,
+                )
+            except Exception as exc:  # noqa: BLE001 - one bad nodule must not stop the run
+                print(f"  {row.nodule_uid}: {type(exc).__name__}: {exc}", flush=True)
+                failed += 1
+                continue
             written += 1
         if index % 25 == 0:
             print(f"  {index}/{len(by_series)} series, {written} written, {skipped} skipped")
