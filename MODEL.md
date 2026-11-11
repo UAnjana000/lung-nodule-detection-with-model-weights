@@ -4,22 +4,73 @@ This file is the single source of truth for what exists right now. Any model sta
 
 ## Status
 
-- Current step: **05 complete** — next is step 06 (preprocessing and cache)
-- Status: OK
-- Last passed gate: step 05 (21 local + 7 remote = 28, all passing on machine `570495`)
+- Current step: **06 in progress** — code complete, nodule cache complete, detector cache 224/863, gate not yet run
+- State: **paused and resumable** — read "Resume here" first
+- Last passed gate: step 05 (21 local + 7 remote = 28, machine `570495`)
 - Last commit / tag: `step-05-pass`
-- Blocker: none. The split files are now **read-only**; do not regenerate them.
+- Blocker: none. The split files are **read-only**; do not regenerate them.
+- Instance `lungscope-l4` is **Paused at ₹0.00/hr**; nothing is running on it.
+
+## Resume here (2026-11-11, 15:58 IST)
+
+The detector build was **stopped on purpose** so the GPU would not bill while unsupervised. It
+had reached **224 of 863** series (train 224/709, val 0/154). Its 224 files are *not* reusable:
+they were written with cubic interpolation, and `resample` was afterwards changed to linear
+(`order=1`) to match the bundle's `Spacingd`. Re-running would otherwise mix two interpolators,
+so **clear the directory first** — the reset script is idempotent and also stops any stray build:
+
+```
+python scripts/idle_guard.py exec ". scripts/remote_env.sh && python scripts/reset_detector_cache.py" --upload
+```
+
+Then, in order:
+
+1. **Launch the rebuild detached** (do not run it inside a short `exec` — the guard kills it and
+   still bills):
+   `python scripts/idle_guard.py exec ". scripts/remote_env.sh && nohup python -u -m lungscope.preprocess.build_cache detector --split train --split val > /home/jl_fs/data/processed/detector.log 2>&1 &" --timeout 90`
+   Expect ~10 volumes/min, so ≈ 85–90 min, roughly **₹60** at ₹41.31/hr.
+2. **Watch it**, then park automatically:
+   `python scripts/idle_guard.py exec ". scripts/remote_env.sh && python scripts/probe_caches.py" --timeout 240`
+   followed by `python scripts/idle_guard.py watch --interval 120`.
+3. **Run the gate**: `python scripts/idle_guard.py gate 06` — must end `PASSED`, which also
+   pauses the instance.
+4. Fill the real sizes into the table below, commit, tag `step-06-pass`, start step 07.
+
+Two traps that already cost time, both worth avoiding again:
+
+* `jl` returns a **new machine id** after every resume, so a pinned `JL_INSTANCE` goes stale and
+   commands fail with "not among [...]". Unset it so the guard resolves the instance by name.
+* Multi-step shell sent through PowerShell mangles `|`, `grep`, `$()` and quotes. Put the logic
+  in a `scripts/*.py` file and call that.
+
+## Step 06 — preprocessing and cache
+
+| Artefact | State |
+| --- | --- |
+| `configs/preprocess.yaml` | every spacing, crop size and HU window; read via `lungscope.config` |
+| `src/lungscope/config.py` | typed loader; the only reader of that file |
+| `src/lungscope/preprocess/pipeline.py` | `window_hu`, `make_segmenter_input`, `make_classifier_input`, `crop_at`, `build_cache`, `build_detector_cache`, `_ras_geometry` |
+| `src/lungscope/preprocess/lungmask.py` | `lung_mask`, `split_sides`, `describe_location` |
+| `src/lungscope/preprocess/build_cache.py` | CLI: `nodule` / `detector` / `all` / `report` |
+| `tests/step06/local` | 21 tests — 16 pass, 5 skip until the caches are visible locally |
+| `tests/step06/remote` | 12 tests — coverage, leakage, RAS geometry, volume preservation |
+
+Measured on the instance (last probe, before the pause):
+
+```
+nodule cache  : 2,389 files      train 1976/1976, val 413/413, test 0
+detector cache:   224 volumes    train  224/709,  val   0/154   <- rebuild required
+```
+
+The four detector numbers are copied from the bundle's own `configs/inference.json` and are
+**not** ours to change: `axcodes=RAS`, spacing `0.703125 x 0.703125 x 1.25 mm`, window
+`-1024..300`, box mode `cccwhd`. `docs/STEP06_NOTES.md` records the two geometry bugs this step
+found — a dropped axis permutation that still round-tripped, and the cubic/linear mismatch.
 
 ## Next action
 
-Step 05 is closed and `splits/{train,val,test}.csv` are frozen. Proceed with `STEPS.md` step 06:
-`preprocess.py` and the cache — resample to isotropic spacing, crop nodule-centred patches,
-store under `data/processed/`. Read the three split CSVs, never re-split.
-
-Verification commands, in order:
-
-1. `python -m pytest tests/step06/local -q` (workstation)
-2. `python scripts/idle_guard.py gate 06` — must end `PASSED`, and it pauses the instance after
+Step 06 needs the detector rebuild + gate (see "Resume here"). After that: step 07, the
+measurement engine (`ARCHITECTURE.md` §4), which is pure geometry and needs no GPU.
 
 **Every remote operation goes through `scripts/idle_guard.py` — the instance is paused by
 default.** It bills ₹41.31/hr while Running and the 600 GB filesystem cannot move to a CPU VM,

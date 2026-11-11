@@ -34,6 +34,8 @@ dependencies = [
     "pyarrow>=15.0",
     "lxml>=5.0",
     "pyyaml>=6.0",
+    # step 06 writes the detector cache as .nii.gz
+    "nibabel>=5.2",
     "pydantic>=2.6",
     "pydantic-settings>=2.2",
     "python-dotenv>=1.0",

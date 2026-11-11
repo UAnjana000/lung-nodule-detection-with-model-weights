@@ -307,7 +307,7 @@ def resample(
     zoom = source_spacing[::-1] / target_spacing[::-1]  # (Z, Y, X) order
     new_shape = np.maximum(np.round(source_shape * zoom).astype(int), 1)
 
-    order = 0 if is_mask else 3
+    order = 0 if is_mask else 1
     dtype = scan.array.dtype if is_mask else np.float32
     resampled = ndimage.zoom(scan.array.astype(np.float32 if order else scan.array.dtype), zoom, order=order)
     # ndimage.zoom rounds the output size; crop or pad to the exact shape so the

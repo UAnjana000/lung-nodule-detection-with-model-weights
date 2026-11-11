@@ -1,0 +1,82 @@
+# Every number that preprocessing depends on, in one file.
+#
+# `STEPS.md` step 06: training and inference both read this file, and nothing here may be
+# hard-coded a second time. `lungscope.config.load_config()` is the only reader.
+#
+# The values under `bundle:` are not ours. They are copied from the MONAI bundle's own
+# configs/inference.json (`pipeline_name` records which), because the detector weights were
+# trained at that spacing, orientation and intensity window. Changing them would feed the
+# pretrained network inputs it never saw.
+
+pipeline_name: lung_nodule_ct_detection
+config_version: 1
+
+# ---- HU windows ---------------------------------------------------------------
+# All windows are (lo, hi) in HU and map linearly to 0..1 with clipping, which is what
+# MONAI's ScaleIntensityRanged does. A voxel below `lo` becomes 0, above `hi` becomes 1.
+windows:
+  # ARCHITECTURE.md 3.2: the segmenter's single input channel.
+  lung: [ -1000.0, 400.0 ]
+  # ARCHITECTURE.md 3.3: the classifier's two channels.
+  classifier_wide: [ -1000.0, 400.0 ]
+  classifier_narrow: [ -200.0, 1500.0 ]
+
+# ---- nodule crops -------------------------------------------------------------
+nodule_crop:
+  # STEPS.md step 06: a 128 mm cube at 1 mm, image plus consensus mask.
+  size_vox: 128
+  spacing_xyz: [ 1.0, 1.0, 1.0 ]
+  # Roughly -1000: what `crop_roi` fills the volume outside the scan with.
+  pad_hu: -1000
+
+# ---- model inputs -------------------------------------------------------------
+segmenter_input:
+  size_vox: 96
+  window: lung
+
+classifier_input:
+  size_vox: 64
+  # Channel order is fixed: 0 = wide, 1 = narrow.
+  channels: [ classifier_wide, classifier_narrow ]
+
+# ---- detector cache -----------------------------------------------------------
+bundle:
+  # configs/inference.json -> preprocessing.transforms[Orientationd].axcodes
+  axcodes: RAS
+  # configs/inference.json -> preprocessing.transforms[Spacingd].pixdim, and the
+  # `dataset_dir` name "LUNA16_Images_resample" agrees with it.
+  spacing_xyz: [ 0.703125, 0.703125, 1.25 ]
+  # configs/inference.json -> preprocessing.transforms[ScaleIntensityRanged]
+  window: [ -1024.0, 300.0 ]
+  # configs/inference.json -> postprocessing.transforms[ConvertBoxModed].dst_mode
+  # (cccwhd = centre x, y, z then width, height, depth, in voxels of the grid below).
+  box_mode: cccwhd
+  # configs/inference.json -> infer_patch_size, recorded for step 09; not used here.
+  infer_patch_size: [ 512, 512, 192 ]
+  # configs/inference.json -> `affine_lps_to_ras: true` on the reader and the
+  # AffineBoxToWorldCoordinated transform. Our arrays are LPS, the bundle's are RAS.
+  lps_to_ras: true
+
+# ---- lung mask ---------------------------------------------------------------
+lung_mask:
+  # A lung is air: below -320 HU. Body, mediastinum and bone are above it.
+  threshold_hu: -320.0
+  # `lung_mask` keeps the largest components that together reach this share of all
+  # supra-threshold voxels, which selects the two lungs and drops trachea and bowel gas.
+  min_component_share: 0.01
+  # Fill holes smaller than this share of the image, so vessels inside a lung do not
+  # punch holes in the mask.
+  max_hole_share: 0.20
+  # Lungs touch at the anterior junction; a light binary opening separates them.
+  opening_iters: 2
+
+# ---- caching ------------------------------------------------------------------
+cache:
+  # `build_cache` and `build_detector_cache` both skip files that already exist, so an
+  # interrupted run resumes. Splits are read from `splits/*.csv`; never re-split here.
+  nodule_dir: processed/nodules
+  detector_dir: processed/detector
+  # `test` is cached by nothing: STEPS.md is explicit that no test item is written.
+  splits: [ train, val ]
+  # JPEG-style compression of the .npz payloads; 4 keeps the files small without loss.
+  compress_level: 4

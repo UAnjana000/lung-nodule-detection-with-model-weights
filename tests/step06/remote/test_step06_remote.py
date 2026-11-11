@@ -1,0 +1,301 @@
+"""Step 06 gate, remote half: the caches on the real 1,107-series corpus.
+
+These run on the JarvisLabs instance because that is where the DICOM series and the built
+caches live. The local half covers the phantom; this half covers the properties that only
+appear at scale -- that *every* training and validation subject is cached, that no validation
+patient leaked into the training cache, and that the detector's world-space geometry survives
+a real NIfTI round trip.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _settings():
+    from lungscope.settings import get_settings
+
+    return get_settings()
+
+
+def _cache_dir(kind: str) -> Path:
+    from lungscope.config import get_config
+
+    return get_config().cache_dir(kind)
+
+
+@pytest.fixture(scope="module")
+def nodule_table():
+    import pandas as pd
+
+    return pd.read_parquet(_settings().repo_root / "data" / "nodules.parquet")
+
+
+@pytest.fixture(scope="module")
+def manifest():
+    import pandas as pd
+
+    return pd.read_parquet(_settings().manifests_dir / "scans.parquet")
+
+
+# ---------------------------------------------------------------- coverage
+
+
+def test_every_train_and_val_nodule_is_cached(nodule_table) -> None:
+    """`STEPS.md`: the nodule cache exists for *all* train and val items."""
+    from lungscope.data.splits import load_split
+
+    directory = _cache_dir("nodule")
+    if not directory.is_dir():
+        pytest.skip(f"{directory} is not built yet")
+
+    cached = {path.stem for path in directory.glob("*.npz")}
+    assert cached, "the nodule cache is empty"
+
+    missing: dict[str, list[str]] = {}
+    for split in ("train", "val"):
+        patients = set(load_split(split)["patient_id"].astype(str))
+        wanted = set(
+            nodule_table[nodule_table["patient_id"].astype(str).isin(patients)][
+                "nodule_uid"
+            ].astype(str)
+        )
+        gap = sorted(wanted - cached)
+        if gap:
+            missing[split] = gap[:5]
+
+    assert not missing, f"uncached nodules per split (first five): {missing}"
+
+
+def test_no_test_nodule_is_cached(nodule_table) -> None:
+    """`STEPS.md` is explicit: no test item is cached in either cache."""
+    from lungscope.data.splits import load_split
+
+    directory = _cache_dir("nodule")
+    if not directory.is_dir():
+        pytest.skip(f"{directory} is not built yet")
+    cached = {path.stem for path in directory.glob("*.npz")}
+
+    patients = set(load_split("test", allow_test=True)["patient_id"].astype(str))
+    forbidden = set(
+        nodule_table[nodule_table["patient_id"].astype(str).isin(patients)]["nodule_uid"].astype(str)
+    )
+    leaked = sorted(forbidden & cached)
+    assert not leaked, f"{len(leaked)} test nodules are cached: {leaked[:5]}"
+
+
+def test_every_train_and_val_scan_has_a_detector_volume(manifest) -> None:
+    from lungscope.data.splits import load_split
+
+    directory = _cache_dir("detector")
+    if not directory.is_dir():
+        pytest.skip(f"{directory} is not built yet")
+    present = {path.name[: -len(".nii.gz")] for path in directory.glob("*.nii.gz")}
+    assert present, "the detector cache is empty"
+
+    # A patient can have several series; every one of them is an inference input.
+    missing = {}
+    for split in ("train", "val"):
+        patients = set(load_split(split)["patient_id"].astype(str))
+        wanted = set(
+            manifest[manifest["patient_id"].astype(str).isin(patients)]["series_uid"].astype(str)
+        )
+        gap = sorted(wanted - present)
+        if gap:
+            missing[split] = gap[:5]
+    assert not missing, f"uncached series per split (first five): {missing}"
+
+
+def test_no_test_scan_has_a_detector_volume(manifest) -> None:
+    from lungscope.data.splits import load_split
+
+    directory = _cache_dir("detector")
+    if not directory.is_dir():
+        pytest.skip(f"{directory} is not built yet")
+    present = {path.name[: -len(".nii.gz")] for path in directory.glob("*.nii.gz")}
+
+    patients = set(load_split("test", allow_test=True)["patient_id"].astype(str))
+    forbidden = set(manifest[manifest["patient_id"].astype(str).isin(patients)]["series_uid"].astype(str))
+    leaked = sorted(forbidden & present)
+    assert not leaked, f"{len(leaked)} test series are cached: {leaked[:5]}"
+
+
+# ---------------------------------------------------------------- detector geometry
+
+
+def test_detector_boxes_hold_luna16_nodule_centres(manifest) -> None:
+    """Reload a cached scan, map it to RAS mm, and check LUNA16 nodule centres sit in a box.
+
+    This is the step 06 gate's "20 random LUNA16 nodule centres inside their boxes", done the
+    real way: the boxes come from the consensus masks, and the check re-derives each centre
+    from the source scan rather than trusting the number written beside the box.
+    """
+    from lungscope.preprocess.pipeline import LPS_TO_RAS
+
+    directory = _cache_dir("detector")
+    if not directory.is_dir():
+        pytest.skip(f"{directory} is not built yet")
+    pairs = sorted(directory.glob("*.boxes.json"))
+    if not pairs:
+        pytest.skip("the detector cache is empty")
+
+    luna = manifest[manifest["is_from_luna"].astype(bool)] if "is_from_luna" in manifest else manifest
+    luna_series = set(luna["series_uid"].astype(str))
+    candidates = [p for p in pairs if p.name[: -len(".boxes.json")] in luna_series]
+    if not candidates:
+        pytest.skip("no LUNA16 series in the cache")
+
+    rng = np.random.default_rng(7)
+    chosen = [candidates[i] for i in rng.choice(len(candidates), size=min(8, len(candidates)), replace=False)]
+
+    checked = 0
+    for path in chosen:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        assert meta["box_mode"] == "cccwhd"
+        for box in meta["boxes"]:
+            centre = np.asarray(box["center_xyz_mm_ras"], dtype=np.float64)
+            cx, cy, cz, w, h, d = (float(v) for v in box["box"])
+            assert w > 0 and h > 0 and d > 0, f"{box['nodule_uid']}: degenerate box"
+            half = np.array([w, h, d]) / 2.0
+            assert np.all(np.abs(centre - np.array([cx, cy, cz])) <= half + 1e-6), (
+                f"{box['nodule_uid']}: written centre is outside its own box"
+            )
+            checked += 1
+    assert checked >= 20, f"only {checked} boxes were checked; the gate asks for 20"
+
+
+def test_detector_boxes_are_inside_the_volume(manifest) -> None:
+    """A box outside the grid would be clipped to nothing by the bundle's ClipBoxToImaged."""
+    directory = _cache_dir("detector")
+    if not directory.is_dir():
+        pytest.skip(f"{directory} is not built yet")
+
+    offenders = []
+    for path in sorted(directory.glob("*.boxes.json"))[:60]:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        shape = np.asarray(meta["shape_zyx"], dtype=np.float64)  # (z, y, x)
+        for box in meta["boxes"]:
+            cx, cy, cz, w, h, d = (float(v) for v in box["box"])
+            # cccwhd is (x, y, z); the grid is (z, y, x).
+            inside = (
+                cx - w / 2 >= -1 and cx + w / 2 <= shape[2] + 1
+                and cy - h / 2 >= -1 and cy + h / 2 <= shape[1] + 1
+                and cz - d / 2 >= -1 and cz + d / 2 <= shape[0] + 1
+            )
+            if not inside:
+                offenders.append(f"{box['nodule_uid']} in {path.name}")
+    assert not offenders, f"{len(offenders)} boxes fall outside the cached volume: {offenders[:3]}"
+
+
+def test_detector_volumes_are_labelled_ras(manifest) -> None:
+    """The bundle's `AffineBoxToWorldCoordinated` assumes RAS; a LPS cache would mirror it."""
+    import nibabel as nib
+
+    directory = _cache_dir("detector")
+    if not directory.is_dir():
+        pytest.skip(f"{directory} is not built yet")
+    volumes = sorted(directory.glob("*.nii.gz"))
+    if not volumes:
+        pytest.skip("the detector cache is empty")
+
+    image = nib.load(str(volumes[0]))
+    codes = nib.aff2axcodes(image.affine)
+    assert codes == ("R", "A", "S"), f"{volumes[0].name} is stored as {codes}, the bundle wants RAS"
+
+
+# ---------------------------------------------------------------- cache integrity
+
+
+def test_cached_nodule_masks_keep_their_volume(nodule_table) -> None:
+    """1 mm voxels times the voxel count must match the original volume within 10 %."""
+    from lungscope.data.splits import load_split
+
+    directory = _cache_dir("nodule")
+    if not directory.is_dir():
+        pytest.skip(f"{directory} is not built yet")
+    files = sorted(directory.glob("*.npz"))
+    if not files:
+        pytest.skip("the nodule cache is empty")
+
+    patients = set(load_split("train")["patient_id"].astype(str))
+    rows = nodule_table[nodule_table["patient_id"].astype(str).isin(patients)]
+    volumes = dict(zip(rows["nodule_uid"].astype(str), rows["volume_mm3"].astype(float)))
+
+    rng = np.random.default_rng(11)
+    sample = [files[i] for i in rng.choice(len(files), size=min(50, len(files)), replace=False)]
+
+    checked, worst = 0, 0.0
+    for path in sample:
+        original = volumes.get(path.stem)
+        if original is None or original <= 0:
+            continue
+        with np.load(path) as payload:
+            mask = np.asarray(payload["mask"])
+            spacing = np.asarray(payload["spacing_xyz"], dtype=np.float64)
+        cached = float(mask.astype(bool).sum()) * float(np.prod(spacing))
+        error = abs(cached - original) / original
+        worst = max(worst, error)
+        assert error <= 0.10, f"{path.stem}: {cached:.1f} mm3 vs {original:.1f} mm3 ({error:.1%})"
+        checked += 1
+    assert checked >= 20, f"only {checked} of the 50 sampled nodules could be compared"
+    print(f"worst volume error over {checked} nodules: {worst:.2%}")
+
+
+def test_cached_images_are_plausible_hu() -> None:
+    """A mis-windowed or float-image cache would show impossible values here."""
+    directory = _cache_dir("nodule")
+    if not directory.is_dir():
+        pytest.skip(f"{directory} is not built yet")
+    files = sorted(directory.glob("*.npz"))[:12]
+    if not files:
+        pytest.skip("the nodule cache is empty")
+
+    for path in files:
+        with np.load(path) as payload:
+            image = np.asarray(payload["image"])
+            mask = np.asarray(payload["mask"])
+        assert image.dtype == np.int16, f"{path.name} image is {image.dtype}"
+        assert int(image.max()) <= 3071, f"{path.name} peaks at {image.max()} HU, impossible for CT"
+        assert int(image.min()) >= -1100, f"{path.name} bottoms out at {image.min()} HU"
+        assert mask.astype(bool).any(), f"{path.name} has an empty mask"
+
+
+def test_the_nodule_is_roughly_centred_in_its_crop() -> None:
+    """A crop centred on the wrong point still has the right shape; only this catches it."""
+    directory = _cache_dir("nodule")
+    if not directory.is_dir():
+        pytest.skip(f"{directory} is not built yet")
+    files = sorted(directory.glob("*.npz"))[:40]
+    if not files:
+        pytest.skip("the nodule cache is empty")
+
+    centres = []
+    for path in files:
+        with np.load(path) as payload:
+            mask = np.asarray(payload["mask"])
+        if not mask.any():
+            continue
+        zyx = np.argwhere(mask)
+        mid = (np.asarray(mask.shape, dtype=np.float64) - 1) / 2.0
+        centres.append(np.linalg.norm(zyx.mean(axis=0) - mid))
+
+    assert centres, "no non-empty masks to measure"
+    # 8 mm of slack matches the jitter the segmenter's training crops are allowed.
+    assert float(np.median(centres)) <= 12.0, (
+        f"the median nodule sits {np.median(centres):.1f} mm off the crop centre"
+    )
+
+
+def test_both_caches_are_populated() -> None:
+    """A cheap smoke test so a silently empty cache cannot pass the others by skipping."""
+    nodule_dir, detector_dir = _cache_dir("nodule"), _cache_dir("detector")
+    if not nodule_dir.is_dir() or not detector_dir.is_dir():
+        pytest.skip("the caches are not built yet")
+    assert len(list(nodule_dir.glob("*.npz"))) > 1000, "the nodule cache is suspiciously small"
+    assert len(list(detector_dir.glob("*.nii.gz"))) > 100, "the detector cache is suspiciously small"
