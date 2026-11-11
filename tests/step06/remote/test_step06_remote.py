@@ -277,6 +277,28 @@ def test_detector_volumes_are_labelled_ras(manifest) -> None:
 # ---------------------------------------------------------------- cache integrity
 
 
+def test_cached_nodule_masks_are_never_empty() -> None:
+    """An empty cube teaches a Dice loss a perfect negative, which is worse than no sample.
+
+    One annotation of 2,647 is thinner than the 1 mm training voxel and does not survive the
+    grid, so `build_cache` skips it and records the count rather than writing zeros. Every cube
+    that *does* exist must therefore hold a mask.
+    """
+    directory = _cache_dir("nodule")
+    if not directory.is_dir():
+        pytest.skip(f"{directory} is not built yet")
+    files = sorted(directory.glob("*.npz"))
+    if not files:
+        pytest.skip("the nodule cache is empty")
+
+    empty = []
+    for path in files:
+        with np.load(path) as payload:
+            if not bool(np.asarray(payload["mask"]).any()):
+                empty.append(path.name)
+    assert not empty, f"{len(empty)} cached cubes hold a zero mask: {empty[:5]}"
+
+
 def test_cached_nodule_masks_keep_their_volume(nodule_table) -> None:
     """1 mm voxels times the voxel count must match the original volume within 10 %."""
     from lungscope.data.splits import load_split

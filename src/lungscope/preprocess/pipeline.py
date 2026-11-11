@@ -259,7 +259,7 @@ def build_cache(split: str) -> None:
         raise RuntimeError(f"the nodule table holds nothing for the {split} patients")
 
     by_series = {uid: group for uid, group in rows.groupby("series_uid")}
-    written = skipped = failed = 0
+    written = skipped = failed = unrepresentable = 0
     for index, (series_uid, group) in enumerate(sorted(by_series.items()), start=1):
         pending = [
             row for row in group.itertuples()
@@ -301,6 +301,18 @@ def build_cache(split: str) -> None:
                     config.nodule_spacing_xyz,
                     is_mask=True,
                 )
+                # A 1 mm grid cannot hold a lesion thinner than 1 mm, and point sampling can
+                # miss such a slice entirely (it is 1 of 2,647 annotations). Writing a cube of
+                # zeros would be worse than skipping: a Dice loss reads it as a perfect negative
+                # and teaches the segmenter to miss that lesion. Skip and count it instead.
+                if not bool(np.asarray(mask_roi.array, dtype=np.int16).any()):
+                    print(
+                        f"  {row.nodule_uid}: skipped, the mask does not survive the "
+                        f"{config.nodule_spacing_xyz[0]} mm grid",
+                        flush=True,
+                    )
+                    unrepresentable += 1
+                    continue
                 _write_nodule(
                     nodule_cache_path(row.nodule_uid),
                     image_roi,
@@ -319,6 +331,7 @@ def build_cache(split: str) -> None:
 
     print(
         f"nodule cache ({split}): {written} written, {skipped} already present, "
+        f"{unrepresentable} not representable on the {config.nodule_spacing_xyz[0]} mm grid, "
         f"{failed} skipped for a missing scan or mask -> {out_dir}"
     )
 
