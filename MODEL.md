@@ -4,23 +4,22 @@ This file is the single source of truth for what exists right now. Any model sta
 
 ## Status
 
-- Current step: **04 complete** — next is step 05 (patient-level splits)
+- Current step: **05 complete** — next is step 06 (preprocessing and cache)
 - Status: OK
-- Last passed gate: step 04 (37 local + 13 remote = 50, all passing on machine `570486`)
-- Last commit / tag: `step-04-pass`
-- Blocker: none. 8 LIDC series are unreadable and recorded under Known issues; the gate's
-  assertions all hold with those 8 excluded.
+- Last passed gate: step 05 (21 local + 7 remote = 28, all passing on machine `570495`)
+- Last commit / tag: `step-05-pass`
+- Blocker: none. The split files are now **read-only**; do not regenerate them.
 
 ## Next action
 
-Step 04 is closed. Proceed with `STEPS.md` step 05: `splits.py` — patient-level `train.csv`,
-`val.csv`, `test.csv` at 70/15/15 with no patient crossing a boundary, stratified so LUNA16
-fold 0 lands in train.
+Step 05 is closed and `splits/{train,val,test}.csv` are frozen. Proceed with `STEPS.md` step 06:
+`preprocess.py` and the cache — resample to isotropic spacing, crop nodule-centred patches,
+store under `data/processed/`. Read the three split CSVs, never re-split.
 
 Verification commands, in order:
 
-1. `python -m pytest tests/step05/local -q` (workstation)
-2. `python scripts/idle_guard.py gate 05` — must end `PASSED`, and it pauses the instance after
+1. `python -m pytest tests/step06/local -q` (workstation)
+2. `python scripts/idle_guard.py gate 06` — must end `PASSED`, and it pauses the instance after
 
 **Every remote operation goes through `scripts/idle_guard.py` — the instance is paused by
 default.** It bills ₹41.31/hr while Running and the 600 GB filesystem cannot move to a CPU VM,
@@ -37,11 +36,13 @@ A bare `jl exec` or `jl resume` is not allowed. Verified end to end on 2026-11-1
 `jl list` then showed `status Paused, cost 0.0`.
 
 The human set the cap at **₹500** and approved working through step 09 before reporting back.
-Balance ≈₹465; the instance is **Paused at ₹0.00/hr**. Step 03 cost ~3 h of L4 wall time for
-downloads and two manifest builds (each opens all 1,107 scans, 15-19 min) — the largest non-GPU
-cost in the plan, and mostly paid because the GPU was left up instead of parked. Step 04 was
-~55 min of instance time, almost all of it the 12-minute remote gate plus the nodule/mask build,
-and every minute of it ran inside the guard.
+The account balance measured on 2026-11-11 is **₹580.91** (`jl status --json`, field
+`balance.balance`; the ₹500 is the budget cap, not the wallet). The instance is **Paused at
+₹0.00/hr**. Step 03 cost ~3 h of L4 wall time for downloads and two manifest builds (each opens
+all 1,107 scans, 15-19 min) — the largest non-GPU cost in the plan, and mostly paid because the
+GPU was left up instead of parked. Step 04 was ~55 min of instance time, almost all of it the
+12-minute remote gate plus the nodule/mask build, and every minute of it ran inside the guard.
+Step 05 has cost one wake per file pulled (four in total).
 
 ### Earlier blocker, resolved
 
@@ -206,7 +207,8 @@ the same command after a pause resumes rather than restarts.
 | Nodule table | `data/nodules.parquet` (repo) | **built** | **2,647 nodules** over 878 annotated series / 870 patients | 3,240 s to build; schema per `ARCHITECTURE.md` §5.3, labels resolve to `None` when no reader gave a rating |
 | Consensus masks | `data/processed/masks/<nodule_uid>.npz` | **built** | one `.npz` per nodule (50% consensus + affine) | 1,387 nodules (52.4%) have >= 3 readers, the LUNA16 positive rule |
 | EDA report | `docs/EDA.md` | **generated** | | produced only by `lungscope.data.eda` from the two parquet files; the gate checks its figures against the tables |
-| Splits | `splits/` | not built | | step 05 |
+| Splits | `splits/{train,val,test}.csv` | **frozen** | **706 / 152 / 152 patients** | committed, read-only after step 05; see the step 05 plan for group arithmetic |
+| Split bundle list | `<data>/manifests/bundle_train_series.txt` | present | 534 series → 533 patients | the exclusion that makes the test split honest |
 
 ### Disk measured on the instance
 
@@ -304,6 +306,13 @@ Exact commands, copied from a terminal where they succeeded.
   `$env:PYTHONPATH="src"; python -c "from lungscope.settings import get_settings; print(get_settings())"`
 - Compute inventory: `jl status --json` (balance and resource counts), `jl list --json`,
   `jl filesystem list --json`, `jl ssh-key list --json`, `jl gpus --json` (per-region free GPUs)
+- Step 05 local gate, on this machine (no local venv; `uvx` supplies the stack, and the data
+  copies pulled into `data/work/` stand in for the mount):
+  `$env:PYTHONPATH="src"; $env:LUNGSCOPE_DATA_DIR=(Resolve-Path data\work).Path; uvx --with pandas --with pyarrow --with pydantic --with pydantic-settings --with pytest --with scikit-image --with numpy --with scipy --with lxml --with pydicom --with SimpleITK python -m pytest tests/step05/local -q`
+- Steps 00-05 local gates together: the same command with every `tests/stepNN/local` folder
+  appended → `159 passed in 19.78s`
+- Regenerate the splits (only if they are ever unfrozen):
+  `uvx --with pandas --with pyarrow --with pydantic --with pydantic-settings python -m lungscope.data.splits --seed 17`
 - Reading `jl ... --json` output on Windows: `Out-File -Encoding utf8` writes a BOM, so
   `json.load` fails with "Unexpected UTF-8 BOM"; decode with `utf-8-sig` first.
 
@@ -412,6 +421,62 @@ Exact commands, copied from a terminal where they succeeded.
 ## Gate log
 
 Newest first. For each step: command, real output, PASS/FAIL.
+
+### Step 05 — patient-level splits (frozen)
+
+`src/lungscope/data/splits.py` splits by **patient**, never by series or nodule, because LIDC
+ships several series per patient and LUNA16 re-containers the same people under a different UID.
+
+The exclusion that shapes everything: the pretrained detector bundle trained on 534 LUNA16
+series, which resolve through the manifest to **533 of the 1,010 patients**. Those 533 may appear
+in train or val but never in test. That leaves 477 eligible test patients in two groups:
+
+| Eligible pool | Patients |
+| --- | --- |
+| LUNA16 fold 0 (in LUNA16, not in the bundle) | 89 |
+| LIDC-only (LUNA16 never released these) | 388 |
+| **total eligible** | **477** |
+
+152 test patients are drawn from both proportionally, so the test split is ~18% fold-0 by
+construction, not 50/50. Asserting 50/50 would fail on correct output.
+
+Frozen sizes (seed 17, `splits/*.csv`, committed):
+
+| Split | Patients | Share | ggo | part_solid | solid | calcified |
+| --- | --- | --- | --- | --- | --- | --- |
+| train | 706 | 69.9% | 164 | 133 | 1,488 | 218 |
+| val | 152 | 15.0% | 40 | 32 | 297 | 36 |
+| test | 152 | 15.0% | 19 | 25 | 183 | 25 |
+
+15.2% of patients have no nodule at all (140 of them). They are kept as a stratification bucket
+so they do not all fall into train, and they are the detection negatives at training time.
+
+Determinism: two runs with seed 17 produce byte-identical CSVs (checked by hashing). The
+allocation is apportionment with largest remainders over nodule-count buckets, not a resample
+until the numbers look nice, which is what makes freezing believable.
+
+Guards, all gate-enforced:
+
+- `assert_no_leakage()` — no patient in two splits, and no test patient among the 533.
+- `load_split("test")` raises unless `allow_test=True`; a test asserts that **no file under
+  `src/`** passes that flag, so only the step 13 evaluation can.
+- A test asserts there is no second splitter in `src/`, and that the CSVs are not gitignored.
+
+### Step 05 — PASS (21 local + 7 remote = 28, machine `570495`)
+
+`splits/{train,val,test}.csv` are committed and frozen: 706 / 152 / 152 patients, 69.9 / 15.0 /
+15.0. See the plan above for the eligibility arithmetic and the class floors.
+
+Two things this step established that are easy to get wrong later:
+
+- **The bundle exclusion is not cosmetic.** 533 of 1,010 patients resolve to a series the
+  pretrained detector trained on. Treating them as ordinary data would leak the pretrained
+  weights' own training set into the test split, and the detector's FROC would look better than
+  it is.
+- **"In proportion" means in proportion to the eligible pool** (89 fold-0 vs 388 LIDC-only), so
+  the test split is ~18% fold-0. The first version of the gate asserted a 10-60% band from a
+  50/50 intuition and failed on correct output; the test now compares the drawn share to the
+  pool share.
 
 ### Step 04 — PASS (37 local + 13 remote = 50, machine `570486`)
 

@@ -81,11 +81,14 @@ def main(argv: list[str] | None = None) -> int:
     except ImportError as exc:
         # pandas raises this from `read_parquet` when neither pyarrow nor fastparquet is
         # installed; the import of pandas itself succeeds. This workstation has no venv, so
-        # the honest answer is to point at the report the instance already wrote.
+        # re-run this script under `uvx`, which supplies the engine without touching the
+        # system python.
         print(
             f"cannot rebuild locally: {exc}\n"
-            f"The tables are in {WORK_DIR}. Either install a parquet engine "
-            "(`pip install pyarrow`) or pull the report the instance produced:\n"
+            f"The tables are in {WORK_DIR}. Re-run under uvx:\n"
+            "  uvx --with pandas --with pyarrow --with pydantic --with pydantic-settings "
+            f"--python {sys.executable} python scripts/fetch_eda.py --skip-pull\n"
+            "or pull the report the instance produced:\n"
             "  python scripts/idle_guard.py pull /home/lungscope/docs/EDA.md docs/EDA.md",
             file=sys.stderr,
         )
