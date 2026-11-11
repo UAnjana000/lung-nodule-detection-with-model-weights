@@ -153,6 +153,54 @@ def test_exec_parses_its_own_argument() -> None:
     )
 
 
+def test_a_failed_command_pauses_even_when_processes_match() -> None:
+    """A command that died cannot have left real work, so leftovers must not block the pause.
+
+    On 2026-11-10 a failed upload left two `scp` children matching the work patterns; the guard
+    saw them as busy, declined to pause, and the GPU billed. The busy check now only guards the
+    success path.
+    """
+    body = ast.dump(_top_level_functions(GUARD)["_with_pause"])
+    assert "failed" in body, "_with_pause does not distinguish a failed command"
+    # The condition must be `busy and not failed`, not a bare `busy`.
+    source = ast.get_source_segment(_source(GUARD), _top_level_functions(GUARD)["_with_pause"])
+    assert "busy and not failed" in source, (
+        "the pause is still skipped whenever a process matches, even after a failure"
+    )
+
+
+def test_upload_creates_the_remote_directory() -> None:
+    """`jl upload` does not create its destination, so a fresh resume would fail the upload."""
+    body = ast.get_source_segment(_source(GUARD), _top_level_functions(GUARD)["_sync_tree"])
+    assert "mkdir -p /home/lungscope" in body, "_sync_tree does not create the remote folder"
+
+
+def test_work_patterns_cannot_match_an_upload_or_ssh_session() -> None:
+    """The probe must not count `scp`/`ssh` as work: their argv contains the repo path."""
+    patterns = _work_patterns()
+    import re
+
+    noise = [
+        "scp -r D:/repo/lungscope/jarvis_labs@host:/home/lungscope/lungscope/JARVIS.md",
+        "ssh -i key.jarvislabs 1.2.3.4 -p 22",
+        "bash -lc cd /home/lungscope && . scripts/remote_env.sh",
+    ]
+    for command in noise:
+        matched = [p for p in patterns if re.search(p, command)]
+        assert not matched, f"{command!r} matches work patterns {matched}"
+
+
+def _work_patterns() -> list:
+    """The patterns, read from the module without importing it as a package module."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_idle_guard_patterns", GUARD)
+    module = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(module)
+    return list(module.WORK_PATTERNS)
+
+
 def test_pause_re_reads_the_live_machine_id() -> None:
     """A resume can hand back a new id, so pausing the remembered one leaks the live instance."""
     body = _top_level_functions(GUARD)["_with_pause"]

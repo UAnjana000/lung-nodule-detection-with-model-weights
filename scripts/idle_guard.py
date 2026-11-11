@@ -47,8 +47,8 @@ GPU_BUSY_PERCENT = 10
 WORK_PATTERNS = (
     r"python[0-9.]* -m lungscope",
     r"python[0-9.]* -m pytest",
-    r"python[0-9.]* .*(build_manifest|train|augment|download_)",
-    r"pytest .*tests/step",
+    r"python[0-9.]* .*(build_manifest|build_nodules|train|augment|download_)",
+    r"(^|/)pytest .*tests/step",
 )
 
 PROBE = r"""
@@ -70,8 +70,12 @@ class JlError(RuntimeError):
     """A `jl` call failed, or printed something that could not be read."""
 
 
-def _run(command: list[str], timeout: int = 300) -> str:
-    """Run a fixed argv (never a shell) and return stdout, raising on a non-zero exit."""
+def _run(command: list[str], timeout: int = 300, check: bool = True) -> tuple[int, str, str]:
+    """Run a fixed argv (never a shell) and return ``(code, stdout, stderr)``.
+
+    With ``check=True`` a non-zero exit raises :class:`JlError`. The remote commands pass
+    ``check=False``, because their output is the diagnosis and a raised exception hides it.
+    """
     try:
         done = subprocess.run(  # noqa: S603 - fixed argv, no shell
             command,
@@ -85,14 +89,25 @@ def _run(command: list[str], timeout: int = 300) -> str:
         raise JlError("the `jl` CLI is not on PATH") from exc
     except subprocess.TimeoutExpired as exc:
         raise JlError(f"`{' '.join(command)}` timed out after {timeout}s") from exc
-    if done.returncode != 0:
-        detail = (done.stderr or done.stdout).strip()
+    code, out, err = done.returncode, done.stdout or "", done.stderr or ""
+    if check and code != 0:
+        detail = (err or out).strip()
         raise JlError(f"`{' '.join(command)}` failed: {detail}")
-    return done.stdout
+    return code, out, err
 
 
 def _jl(args: list[str], timeout: int = 300) -> str:
-    return _run(["jl", *args], timeout=timeout)
+    """Run `jl ...`, returning stdout and raising on failure."""
+    return _run(["jl", *args], timeout=timeout)[1]
+
+
+def _jl_unchecked(args: list[str], timeout: int = 300) -> tuple[int, str, str]:
+    """Run `jl ...` and return its real exit code, stdout and stderr without raising.
+
+    Used for remote commands: a probe that fails on the instance explains itself in stderr, and
+    raising would throw that away and report only "exited with code 1".
+    """
+    return _run(["jl", *args], timeout=timeout, check=False)
 
 
 def _json(text: str, what: str):
@@ -138,6 +153,25 @@ def current_state() -> str:
     return str(resolve().get("status", "unknown")).strip().lower()
 
 
+# Pause and resume are not instantaneous: the API reports `Pausing` / `Resuming` in between,
+# and both resume and pause refuse to run against those states. On 2026-11-10 a resume landed
+# while the previous call was still pausing, so `ensure` saw `Running` refuse the resume and
+# gave up. Waiting the transition out is the only correct answer.
+TRANSIENT_STATES = {"pausing": "paused", "resuming": "running"}
+
+
+def wait_for_steady(timeout: int = 300, interval: int = 5) -> str:
+    """Block until the instance is `running`, `paused` or `destroyed`, and return that."""
+    deadline = time.monotonic() + timeout
+    while True:
+        state = current_state()
+        if state not in TRANSIENT_STATES:
+            return state
+        if time.monotonic() > deadline:
+            raise JlError(f"instance stuck in {state!r} for {timeout}s")
+        time.sleep(interval)
+
+
 def machine_id() -> str:
     return str(resolve()["machine_id"])
 
@@ -179,7 +213,7 @@ def pause(quiet: bool = False) -> str:
     between :func:`current_state` and the call (a watcher, or the CLI's own idle timer), so a
     "must be Running" answer is treated as "already parked" rather than a failure.
     """
-    state = current_state()
+    state = wait_for_steady()
     if state != "running":
         if not quiet:
             print(f"already {state}; nothing to pause")
@@ -200,43 +234,84 @@ def pause(quiet: bool = False) -> str:
 
 def ensure() -> str:
     """Bring the instance up if needed; return the machine_id (resume may return a new one)."""
-    state = current_state()
+    state = wait_for_steady()
     if state == "running":
         return machine_id()
     if state == "destroyed":
         raise JlError("the instance is destroyed; recreate it per ENVIRONMENT.md")
     instance_id = machine_id()
-    out = _json(_jl(["resume", instance_id, "--yes", "--json"], timeout=900), "jl resume")
+    try:
+        out = _json(_jl(["resume", instance_id, "--yes", "--json"], timeout=900), "jl resume")
+    except JlError as exc:
+        # The state can flip to Running between the check above and the call. That is the
+        # outcome we wanted, not a failure.
+        if "Can only resume a Paused instance" not in str(exc):
+            raise
+        out = None
     resumed = str((out or {}).get("machine_id") or instance_id)
     print(f"resumed {resumed}", file=sys.stderr)
     return resumed
 
 
+def _sync_tree(instance_id: str) -> None:
+    """Upload the repo to /home/lungscope, flattened one level.
+
+    `jl run` needs rsync on the workstation, which this Windows box does not have, so the tree
+    is pushed with `jl upload` instead. That creates <remote>/<dirname>, hence the flatten; a
+    stray nested copy would shadow the real one on `PYTHONPATH`.
+    """
+    tree = Path(__file__).resolve().parents[1]
+    # `jl upload` will not create the destination, and a freshly resumed container may not have
+    # it yet (only /home survives a pause, and the folder is made by the first upload or by
+    # `jl run`). Creating it first is what makes the upload idempotent.
+    _jl(
+        [
+            "exec",
+            instance_id,
+            "--",
+            "bash",
+            "-lc",
+            "mkdir -p /home/lungscope",
+        ],
+        timeout=120,
+    )
+    _jl(["upload", instance_id, str(tree), "/home/lungscope/"], timeout=1800)
+    _jl(
+        [
+            "exec",
+            instance_id,
+            "--",
+            "bash",
+            "-lc",
+            "if [ -d /home/lungscope/lungscope ]; then "
+            "cp -a /home/lungscope/lungscope/. /home/lungscope/ && "
+            "rm -rf /home/lungscope/lungscope; fi",
+        ],
+        timeout=600,
+    )
+
+
 def remote_run(instance_id: str, script: str, script_args: list[str], poll: int = 15) -> int:
     """Run one of the remote scripts on the instance and return its exit code.
 
-    `jl run` needs rsync on the workstation, which this Windows box does not have, so the tree
-    is uploaded with `jl upload` (tar-free, rsync-free) and the script is run with `jl exec`.
-    Both are wrapped in the same resume-then-pause lifecycle, so the fallback does not leak the
-    GPU either.
+    The tree is uploaded first, so the gate tests the code that is in the repo right now.
     """
-    tree = Path(__file__).resolve().parents[1]
-    _jl(["upload", instance_id, str(tree), "/home/lungscope/"], timeout=1800)
-    # `jl upload` of a directory creates <remote>/<dirname>, so flatten it the way
-    # scripts/jarvis_bootstrap.sh does; otherwise the scripts land one level too deep.
+    _sync_tree(instance_id)
     script_args_q = " ".join(shlex.quote(a) for a in script_args)
-    inner = (
-        "set -e; "
-        "if [ -d /home/lungscope/lungscope ]; then "
-        "cp -a /home/lungscope/lungscope/. /home/lungscope/ && rm -rf /home/lungscope/lungscope; fi; "
-        f"cd /home/lungscope && bash {script} {script_args_q}"
+    inner = f"cd /home/lungscope && bash {script} {script_args_q}"
+    code, out, err = _jl_unchecked(
+        ["exec", instance_id, "--", "bash", "-lc", inner], timeout=6 * 3600
     )
-    out = _jl(["exec", instance_id, "--", "bash", "-lc", inner], timeout=6 * 3600)
-    print(out.strip())
-    return 0
+    # Both streams are printed: a gate's failure text usually arrives on stderr, and the
+    # caller needs the real exit code so `_with_pause` can report PASSED/FAILED honestly.
+    if out.strip():
+        print(out.strip())
+    if err.strip():
+        print(err.strip(), file=sys.stderr)
+    return code
 
 
-def remote_exec(instance_id: str, command: str, timeout: int = 3600) -> int:
+def remote_exec(instance_id: str, command: str, timeout: int = 3600, upload: bool = False) -> int:
     """Run one shell command on the instance, then pause it.
 
     This is the escape hatch for the small ad-hoc questions that would otherwise tempt a raw
@@ -245,15 +320,22 @@ def remote_exec(instance_id: str, command: str, timeout: int = 3600) -> int:
     left the instance Running, and each wake-up bills a minimum of about Rs 0.73 even when the
     command takes a second. Going through here makes the cheap thing the safe thing.
 
-    No upload: it runs against the tree already on the instance, which is what an inspection
-    command wants and avoids copying 200 MB to read one number. Use `job` or `gate` when the
-    code itself changed. The command runs under `bash -lc`, so `scripts/remote_env.sh` can be
-    sourced the normal way.
+    By default nothing is uploaded, so an inspection command runs against the tree already on
+    the instance and does not pay to copy 200 MB to read one number. Pass ``upload=True`` when
+    the command uses code that changed or is new. The command runs under `bash -lc`, so
+    `scripts/remote_env.sh` can be sourced the normal way.
     """
+    if upload:
+        _sync_tree(instance_id)
     inner = f"cd /home/lungscope && {command}"
-    out = _jl(["exec", instance_id, "--", "bash", "-lc", inner], timeout=timeout)
-    print(out.strip())
-    return 0
+    code, out, err = _jl_unchecked(
+        ["exec", instance_id, "--", "bash", "-lc", inner], timeout=timeout
+    )
+    if out.strip():
+        print(out.strip())
+    if err.strip():
+        print(err.strip(), file=sys.stderr)
+    return code
 
 
 def _with_pause(instance_id: str, body) -> int:
@@ -263,13 +345,22 @@ def _with_pause(instance_id: str, body) -> int:
     this same call can hand back a new machine id, and pausing the old one is exactly the bug
     that left instances Running under ids nobody was watching (570081 -> 570199 -> ... -> 570206
     on 2026-11-10). Whatever is on the account now is what gets parked.
+
+    If ``body`` *raised*, the instance is paused unconditionally. A command that died cannot have
+    left legitimate work behind, and on 2026-11-10 a failed upload left two ``scp`` children
+    whose command lines matched the work patterns, so the guard declined to pause and the GPU
+    kept billing. The busy check therefore only guards the success path, where a real worker
+    (a cache build, a training run) might legitimately still be alive.
     """
     code = 1
+    failed = False
     try:
         code = body(instance_id)
+        failed = code != 0
     except JlError as exc:
         print(f"error: {exc}", file=sys.stderr)
         code = 1
+        failed = True
     finally:
         try:
             live_id = machine_id()
@@ -282,14 +373,20 @@ def _with_pause(instance_id: str, body) -> int:
             print(f"could not probe before pausing: {exc}", file=sys.stderr)
             busy = False
             info = {"proc_count": 0, "gpu_util": 0.0}
-        if busy:
+        if busy and not failed:
             print(
                 f"NOT pausing {live_id}: {info['proc_count']} process(es) still running "
-                f"(gpu {info['gpu_util']:.0f}%). Stop them, then run "
-                f"`python scripts/idle_guard.py pause`.",
+                f"(gpu {info['gpu_util']:.0f}%) even though the command succeeded. Stop them, "
+                f"then run `python scripts/idle_guard.py pause`.",
                 file=sys.stderr,
             )
         else:
+            if busy and failed:
+                print(
+                    f"command failed; pausing {live_id} anyway (the "
+                    f"{info['proc_count']} matching process(es) are leftovers, not work)",
+                    file=sys.stderr,
+                )
             pause()
     return code
 
@@ -336,6 +433,11 @@ def main(argv: list[str] | None = None) -> int:
     # name, and a positional of the same name would overwrite it with the shell text.
     run_exec.add_argument("shell_command", help="shell command, run under bash -lc")
     run_exec.add_argument("--timeout", type=int, default=3600)
+    run_exec.add_argument(
+        "--upload",
+        action="store_true",
+        help="sync the repo first; needed when the command uses new or changed code",
+    )
 
     gate = sub.add_parser("gate", help="ensure -> remote gate NN -> always pause")
     gate.add_argument("step")
@@ -348,6 +450,15 @@ def main(argv: list[str] | None = None) -> int:
     watch = sub.add_parser("watch", help="pause as soon as the instance is idle")
     watch.add_argument("--interval", type=int, default=30)
     watch.add_argument("--once", action="store_true")
+
+    pull = sub.add_parser(
+        "pull", help="ensure -> download a remote path -> always pause"
+    )
+    pull.add_argument("remote_path", help="absolute path on the instance")
+    pull.add_argument("local_path", help="where to put it on this workstation")
+    pull.add_argument(
+        "--recursive", action="store_true", help="download a directory"
+    )
 
     args = parser.parse_args(argv)
 
@@ -417,9 +528,27 @@ def main(argv: list[str] | None = None) -> int:
             instance_id = ensure()
 
             def run_one(_instance_id: str) -> int:
-                return remote_exec(_instance_id, args.shell_command, args.timeout)
+                return remote_exec(
+                    _instance_id, args.shell_command, args.timeout, upload=args.upload
+                )
 
             return _with_pause(instance_id, run_one)
+
+        if args.command == "pull":
+            instance_id = ensure()
+
+            def run_pull(_instance_id: str) -> int:
+                # Same reason as `exec`: a raw `jl download` leaves the instance Running.
+                # The destination is made first because `jl download` will not create it.
+                Path(args.local_path).parent.mkdir(parents=True, exist_ok=True)
+                argv = ["download", _instance_id, args.remote_path, args.local_path]
+                if args.recursive:
+                    argv.append("--recursive")
+                _jl(argv, timeout=3600)
+                print(f"pulled {args.remote_path} -> {args.local_path}")
+                return 0
+
+            return _with_pause(instance_id, run_pull)
 
         if args.command == "job":
             instance_id = ensure()

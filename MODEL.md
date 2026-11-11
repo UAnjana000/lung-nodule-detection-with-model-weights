@@ -4,22 +4,23 @@ This file is the single source of truth for what exists right now. Any model sta
 
 ## Status
 
-- Current step: **03 complete** — next is step 04 (nodule annotations, labels, EDA)
+- Current step: **04 complete** — next is step 05 (patient-level splits)
 - Status: OK
-- Last passed gate: step 03 (17 local + 9 remote = 26, all passing on machine `570199`)
-- Last commit / tag: `step-03-pass`
+- Last passed gate: step 04 (37 local + 13 remote = 50, all passing on machine `570486`)
+- Last commit / tag: `step-04-pass`
 - Blocker: none. 8 LIDC series are unreadable and recorded under Known issues; the gate's
   assertions all hold with those 8 excluded.
 
 ## Next action
 
-Step 03 is closed. Proceed with `STEPS.md` step 04: `pylidc` configuration, `lidc.py`, `luna.py`,
-the nodule table and the EDA report.
+Step 04 is closed. Proceed with `STEPS.md` step 05: `splits.py` — patient-level `train.csv`,
+`val.csv`, `test.csv` at 70/15/15 with no patient crossing a boundary, stratified so LUNA16
+fold 0 lands in train.
 
 Verification commands, in order:
 
-1. `python -m pytest tests/step04/local -q` (workstation)
-2. `python scripts/idle_guard.py gate 04` — must end `PASSED`, and it pauses the instance after
+1. `python -m pytest tests/step05/local -q` (workstation)
+2. `python scripts/idle_guard.py gate 05` — must end `PASSED`, and it pauses the instance after
 
 **Every remote operation goes through `scripts/idle_guard.py` — the instance is paused by
 default.** It bills ₹41.31/hr while Running and the 600 GB filesystem cannot move to a CPU VM,
@@ -36,9 +37,11 @@ A bare `jl exec` or `jl resume` is not allowed. Verified end to end on 2026-11-1
 `jl list` then showed `status Paused, cost 0.0`.
 
 The human set the cap at **₹500** and approved working through step 09 before reporting back.
-Balance ₹480.07; the instance is **Paused at ₹0.00/hr**. Step 03 cost ~3 h of L4 wall time for
+Balance ≈₹465; the instance is **Paused at ₹0.00/hr**. Step 03 cost ~3 h of L4 wall time for
 downloads and two manifest builds (each opens all 1,107 scans, 15-19 min) — the largest non-GPU
-cost in the plan, and mostly paid because the GPU was left up instead of parked.
+cost in the plan, and mostly paid because the GPU was left up instead of parked. Step 04 was
+~55 min of instance time, almost all of it the 12-minute remote gate plus the nodule/mask build,
+and every minute of it ran inside the guard.
 
 ### Earlier blocker, resolved
 
@@ -200,7 +203,9 @@ the same command after a pause resumes rather than restarts.
 | Scan manifest | `/home/jl_fs/data/manifests/scans.parquet` | **built** | **1,107 rows** = 1,018 LIDC series + 89 LUNA16 volumes | 1,126 s to build (opens every scan); **8 unreadable**, all LIDC |
 | LNDb (optional) | — | not downloaded | | optional external test only, never required |
 | Phantom fixture | `data/fixtures/phantom` | built by step 02 | | synthetic, used by the step 02 gate |
-| Nodule cache | `data/processed/nodules` | not built | | step 04 |
+| Nodule table | `data/nodules.parquet` (repo) | **built** | **2,647 nodules** over 878 annotated series / 870 patients | 3,240 s to build; schema per `ARCHITECTURE.md` §5.3, labels resolve to `None` when no reader gave a rating |
+| Consensus masks | `data/processed/masks/<nodule_uid>.npz` | **built** | one `.npz` per nodule (50% consensus + affine) | 1,387 nodules (52.4%) have >= 3 readers, the LUNA16 positive rule |
+| EDA report | `docs/EDA.md` | **generated** | | produced only by `lungscope.data.eda` from the two parquet files; the gate checks its figures against the tables |
 | Splits | `splits/` | not built | | step 05 |
 
 ### Disk measured on the instance
@@ -251,8 +256,23 @@ belongs in `src/lungio/`-style modules only (see `ARCHITECTURE.md` §4).
 | `scripts/probe_unreadable.py` | `describe(folder)` | Classifies a rejected series: repeated positions vs gap, and whether duplicates are pixel-identical | 03 |
 | `scripts/probe_grid_repair.py` | `classify(folder)` / `verdict(info)` | Decides repairable vs must-exclude from slot count and `InstanceNumber` order | 03 |
 | `scripts/probe_unreadable_nodules.py` | `main(argv)` | Which rejected series carry LIDC annotations, i.e. how many nodules an exclusion costs | 03 |
-| `scripts/idle_guard.py` | `guard` / `job` / `exec` / `gate` | Run something and pause in a `finally`, so the GPU never bills between commands | 01 |
+| `scripts/idle_guard.py` | `guard` / `job` / `exec` / `pull` / `gate` | Run something and pause in a `finally`, so the GPU never bills between commands | 01 |
 | `scripts/idle_guard.py` | `pause` / `ensure` / `status` / `watch` | Park it, wake it (printing the possibly-new id), or park it when it goes idle | 01 |
+| `scripts/idle_guard.py` | `wait_for_steady` | Blocks out the `Pausing`/`Resuming` transitions, which resume and pause both refuse | 04 |
+| `src/lungscope/data/lidc.py` | `load_annotations(sqlite)` | Queries `pylidc.sqlite` directly; the package's own mask helpers break under NumPy 2 | 04 |
+| `src/lungscope/data/lidc.py` | `parse_coords` | XML contour pairs are `(x, y)` = `(col, row)`; swaps to `(row, col)` for indexing | 04 |
+| `src/lungscope/data/lidc.py` | `SliceGrid` | Maps `image_z_position` (mm) to a slice index through the scan's geometry | 04 |
+| `src/lungscope/data/lidc.py` | `cluster_nodules` | Groups annotations that overlap spatially into one nodule | 04 |
+| `src/lungscope/data/lidc.py` | `consensus_mask` | 50% consensus of the reader masks, per voxel | 04 |
+| `src/lungscope/data/lidc.py` | `reader_mask` | Rasterises one reader's contours onto the scan grid with `skimage.draw.polygon` | 04 |
+| `src/lungscope/data/lidc.py` | `mask_measures` | Equivalent-sphere diameter and volume from a mask | 04 |
+| `src/lungscope/data/lidc.py` | `resolve_labels` | Ratings → `solidity`/`calcification`; a missing rating stays `None` | 04 |
+| `src/lungscope/data/lidc.py` | `build_nodule_rows` | The per-nodule row builder the CLI wraps | 04 |
+| `src/lungscope/data/luna.py` | `load_luna_annotations` | `annotations.csv` → `center_xyz_mm` per row | 04 |
+| `src/lungscope/data/luna.py` | `match_centres_to_masks` / `match_many` | KD-tree over **all** mask voxels (surface-only under-matches badly) | 04 |
+| `src/lungscope/data/build_nodules.py` | `build_nodule_table` | Writes `nodules.parquet` and every consensus `.npz` | 04 |
+| `src/lungscope/data/eda.py` | `build_report` | Writes `docs/EDA.md` from the two parquet files only | 04 |
+| `scripts/fetch_eda.py` | `main(argv)` | Pulls both tables via the guard and rebuilds the report locally | 04 |
 | `scripts/remote_env.sh` | (sourced) | Exports the four remote dirs and `PYTHONPATH`; rewrites `~/.pylidcrc`; ensures dirs | 01 |
 | `scripts/run_gate.sh` | (on instance) | Runs `pytest tests/stepNN/{local,remote}` inside the venv | 01 |
 | `scripts/remote_job.sh` | (on instance) | `python -m <module> <args>` with the remote env sourced | 01 |
@@ -393,7 +413,51 @@ Exact commands, copied from a terminal where they succeeded.
 
 Newest first. For each step: command, real output, PASS/FAIL.
 
-### Step 03 — PASS (17 local + 9 remote, machine `570199`)
+### Step 04 — PASS (37 local + 13 remote = 50, machine `570486`)
+
+The nodule table is built, the consensus masks are on disk, and the EDA report is generated by
+code from the two parquet files.
+
+```
+tests/step04/local ................................. 37 passed
+tests/step04/remote/test_step04_remote.py .......... 13 passed
+======================== 50 passed in 738.83s (0:12:18) ========================
+```
+
+The remote half is slow (12 min) because it re-opens LIDC DICOM series to verify that the
+consensus masks line up with the LUNA16 centres; nothing there is a GPU workload.
+
+Findings, all of which cost a rebuild:
+
+- **`pylidc`'s mask helpers do not run under NumPy 2.x.** `Annotation.bbox()`,
+  `boolean_mask()`, `contours_matrix()` and `cluster_annotations()` call `np.int`/`np.float`/
+  `np.bool`, removed in NumPy 2. The SQLite database itself is intact (6,859 annotations, 41,406
+  contours, 1,018 scans), so `lidc.py` queries it directly and rasterises with
+  `skimage.draw.polygon` instead of calling those helpers.
+- **Contour pairs are `(x, y)` = `(col, row)`, not `(row, col)`.** Parsing them as `(row, col)`
+  transposed every mask, and LUNA16 centre agreement came out at a median 68.09 mm instead of
+  5.19 mm. `scripts/probe_coord_order.py` measures both orientations; `parse_coords` swaps to
+  `(y, x)`. This is the single most expensive mistake of the step.
+- **The `contours` table has no slice index**, only `image_z_position` (mm). `SliceGrid` maps mm
+  to an index through the scan's own geometry instead of trusting filename order.
+- **Matching LUNA16 centres to surfaces fails; match to voxels.** Indexing only the mask
+  boundary gave a 3.3% match rate, because a centre inside a 20 mm nodule is >3 mm from its
+  surface. Indexing all mask voxels gives 100%: 1,186 points, median diameter delta 1.27 mm
+  against a 1.5 mm gate.
+
+Cohort at pass: 2,647 nodules over 878 annotated series (870 patients), 1,387 (52.4%) marked by
+at least three readers. Labels: 1,968 solid, 190 part_solid, 223 ggo, 266 missing; 279 calcified,
+2,318 not, 50 missing. Median slice thickness 2.00 mm, 11.0% thicker than 2.5 mm.
+
+Two tools were fixed while closing this out:
+
+- `idle_guard.py` now waits out the `Pausing`/`Resuming` states. A resume that landed while the
+  previous call was still pausing saw `Running` and refused, and `ensure` gave up with
+  `Can only resume a Paused instance`.
+- `idle_guard.py` gained `pull <remote> <local>`: `jl download` has the same problem as
+  `jl exec`/`jl resume` — it needs a Running instance and leaves it Running. `fetch_eda.py` now
+  goes through it.
+
 
 Remote, on machine `570199` (the resume of `570081`; same data filesystem `fs_id` 4499), through
 the step's own gate script — 24 tests, because `run_gate.sh` runs the local half too:
