@@ -351,6 +351,7 @@ def crop_roi(
     size_vox,
     spacing_xyz,
     pad_hu: int = -1000,
+    is_mask: bool = False,
 ) -> Roi:
     """Resampled, padded, cube crop centred on a world point.
 
@@ -358,6 +359,12 @@ def crop_roi(
     voxels map back to world millimetres with :func:`voxel_to_world` and no extra
     arithmetic. ``size_vox`` is the output cube edge in voxels; parts that fall
     outside the scan are filled with ``pad_hu``.
+
+    ``is_mask`` selects nearest-neighbour instead of linear interpolation. That is a fixed rule
+    in `ARCHITECTURE.md` section 4 ("images with linear, masks with nearest-neighbour"), and it
+    is not cosmetic: a consensus mask can be a single slice thick on a 0.6 mm grid, and linear
+    interpolation then averages it toward zero everywhere and the cube comes back empty. Nearest
+    keeps every surviving source voxel, and cannot invent half-voxels on the boundary either.
     """
     from scipy import ndimage
 
@@ -389,17 +396,16 @@ def crop_roi(
 
     # ndimage takes one coordinate array per axis of the source array, in (Z, Y, X).
     coordinates = [source_zyx[..., 2], source_zyx[..., 1], source_zyx[..., 0]]
-    # Trilinear (order=1), not cubic: the phantom has hard HU edges (lung -850 against
-    # a 50 HU sphere), and order=3 overshoots across them by roughly 10 HU. The gate
-    # requires the interpolated centre to stay within +-5 HU of the truth, and linear
-    # interpolation cannot overshoot. The ROI is fed to models that are trained on
-    # linearly resampled data throughout the pipeline (ARCHITECTURE.md section 4).
+    # Masks are nearest-neighbour, images are linear (`ARCHITECTURE.md` section 4). Linear on a
+    # mask averages a thin lesion toward zero: a mask one slice thick on a 0.6 mm grid vanishes
+    # entirely, which is how 2 of 2,389 cubes came back empty even with the right mask.
+    order = 0 if is_mask else 1
     values = ndimage.map_coordinates(
         scan.array.astype(np.float32),
         coordinates,
-        order=1,
+        order=order,
         mode="constant",
-        cval=float(pad_hu),
+        cval=0.0 if is_mask else float(pad_hu),
         prefilter=False,
     )
     # `values` is indexed (x, y, z) because the meshgrid was built that way; the

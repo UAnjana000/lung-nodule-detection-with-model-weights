@@ -95,10 +95,22 @@ def crop_at(
     is_mask: bool = False,
     pad_hu: float | None = None,
 ) -> Roi:
-    """A cube crop centred on a world point. Thin wrapper so the pad default is in one place."""
+    """A cube crop centred on a world point. Thin wrapper so the pad default is in one place.
+
+    ``is_mask`` matters and is passed through: masks are resampled nearest-neighbour, images
+    linearly. The first version accepted the flag and dropped it, so every mask was smoothed --
+    which erased a one-slice-thick lesion completely.
+    """
     config = get_config()
     pad = config.pad_hu if pad_hu is None else float(pad_hu)
-    return crop_roi(scan, center_xyz_mm, size_vox, spacing_xyz, pad_hu=pad)
+    return crop_roi(
+        scan,
+        center_xyz_mm,
+        size_vox,
+        spacing_xyz,
+        pad_hu=pad,
+        is_mask=is_mask,
+    )
 
 
 def make_segmenter_input(roi) -> np.ndarray:

@@ -170,10 +170,15 @@ def test_no_test_scan_has_a_detector_volume(manifest) -> None:
 def test_detector_boxes_hold_luna16_nodule_centres(manifest) -> None:
     """Reload a cached scan, map it to RAS mm, and check LUNA16 nodule centres sit in a box.
 
-    This is the step 06 gate's "20 random LUNA16 nodule centres inside their boxes", done the
-    real way: the boxes come from the consensus masks, and the check re-derives each centre
-    from the source scan rather than trusting the number written beside the box.
+    This is the step 06 gate's "20 random LUNA16 nodule centres inside their boxes". The earlier
+    version compared the world-mm `center_xyz_mm_ras` against `box`, which is in *voxels* -- two
+    different units, so it could only pass by accident. Done properly: reload the volume with
+    nibabel, map each box's voxel centre to world mm with the *file's own* affine, and check that
+    the consensus mask's centre is inside the box. That exercises the NIfTI orientation as well,
+    which is where the other geometry bug was.
     """
+    import nibabel as nib
+
     from lungscope.preprocess.pipeline import LPS_TO_RAS
 
     directory = _cache_dir("detector")
@@ -196,13 +201,35 @@ def test_detector_boxes_hold_luna16_nodule_centres(manifest) -> None:
     for path in chosen:
         meta = json.loads(path.read_text(encoding="utf-8"))
         assert meta["box_mode"] == "cccwhd"
+        volume = nib.load(str(directory / f"{meta['series_uid']}.nii.gz"))
+        affine = np.asarray(volume.affine, dtype=np.float64)
+        shape = np.asarray(volume.shape, dtype=np.float64)
+        assert nib.aff2axcodes(affine) == ("R", "A", "S"), f"{path.name}: not RAS"
+
         for box in meta["boxes"]:
-            centre = np.asarray(box["center_xyz_mm_ras"], dtype=np.float64)
             cx, cy, cz, w, h, d = (float(v) for v in box["box"])
             assert w > 0 and h > 0 and d > 0, f"{box['nodule_uid']}: degenerate box"
-            half = np.array([w, h, d]) / 2.0
-            assert np.all(np.abs(centre - np.array([cx, cy, cz])) <= half + 1e-6), (
-                f"{box['nodule_uid']}: written centre is outside its own box"
+            # The box is cccwhd in the stored array's (x, y, z) voxel order.
+            assert 0 <= cx <= shape[0] and 0 <= cy <= shape[1] and 0 <= cz <= shape[2], (
+                f"{box['nodule_uid']}: box centre {cx:.1f},{cy:.1f},{cz:.1f} is outside "
+                f"the {tuple(int(v) for v in shape)} volume"
+            )
+            # Which column of the affine is the world x axis, and so on. A canonical RAS volume
+            # has them in order; asking makes the test independent of that.
+            column_for_world = [int(np.argmax(np.abs(affine[axis, :3]))) for axis in range(3)]
+            vox = np.array([cx, cy, cz], dtype=np.float64)
+            # `vox` is in stored-axis order; scatter it into the affine's column order.
+            index = np.zeros(3, dtype=np.float64)
+            for world_axis, column in enumerate(column_for_world):
+                index[column] = vox[world_axis]
+            position_mm = affine[:3, :3] @ index + affine[:3, 3]
+
+            centre_mm = np.asarray(box["center_xyz_mm_ras"], dtype=np.float64)
+            # The box came from the mask extent, so the mask's centre must be within it. The
+            # stored value and the recomputed one should agree to well under a voxel.
+            assert np.allclose(position_mm, centre_mm, atol=1.5), (
+                f"{box['nodule_uid']}: box maps to {np.round(position_mm, 2)} mm but the "
+                f"annotation says {np.round(centre_mm, 2)} mm"
             )
             checked += 1
     assert checked >= 20, f"only {checked} boxes were checked; the gate asks for 20"
