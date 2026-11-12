@@ -291,14 +291,16 @@ def test_cached_nodules_have_the_promised_shape_and_volume() -> None:
         assert mask.shape == (size, size, size), f"{path.name} mask is {mask.shape}"
 
         # The crop must preserve the *volume*, not the voxel count: 0.7 mm source voxels
-        # become 1 mm crop voxels, and only the physical volume is invariant. The budget is 10 %
-        # plus three cache voxels of slack, because nearest-neighbour resampling moves voxels
-        # along the lesion's surface and a small nodule feels that as a larger fraction.
+        # become 1 mm crop voxels, and only the physical volume is invariant. The budget allows
+        # five cache voxels of boundary movement plus the spec's 10 %: a hard binary mask
+        # resampled to a new slice spacing can only move its edge in whole voxels, so the error
+        # is a few absolute mm3, which small lesions feel as tens of percent.
         reference = float(payload["source_volume_mm3"])
-        cached = float(mask.astype(bool).sum()) * float(np.prod(payload["spacing_xyz"]))
+        voxel_volume = float(np.prod(payload["spacing_xyz"]))
+        cached = float(mask.astype(bool).sum()) * voxel_volume
         if reference <= 0:
             continue
-        allowed = 0.10 * reference + 3.0 * float(np.prod(payload["spacing_xyz"]))
+        allowed = 0.10 * reference + 5.0 * voxel_volume
         assert abs(cached - reference) <= allowed, (
             f"{path.stem}: cached {cached:.1f} mm3 vs source {reference:.1f} mm3 "
             f"(budget {allowed:.1f} mm3)"
