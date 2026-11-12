@@ -4,6 +4,11 @@ Called when the human asks to stop. Killing explicitly matters: pausing with a b
 running loses that build's progress anyway, so the two should happen in that order rather than
 relying on the pause to clean up.
 
+Every remote command goes through :mod:`scripts.idle_guard`, which resumes the instance, runs
+the command, and pauses it again even on failure. Nothing here calls ``jl exec`` directly --
+``tests/step01/local/test_idle_policy.py`` enforces that, because an unguarded call is exactly
+how an instance is left billing after the work is done.
+
     python scripts/stop_remote.py
 """
 
@@ -25,6 +30,16 @@ def _machine_id() -> str:
     return ""
 
 
+def _guard(*args: str) -> subprocess.CompletedProcess[str]:
+    """Run one ``idle_guard`` subcommand, guarding the instance for us."""
+    return subprocess.run(
+        [sys.executable, "scripts/idle_guard.py", *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 def main() -> int:
     machine = _machine_id()
     if not machine:
@@ -37,19 +52,14 @@ def main() -> int:
         "pkill -f build_cache; pkill -f pytest; pkill -f lungscope; sleep 2; "
         "ps -eo args | grep -E 'buildcache|build_cache|pytest|lungscope' | grep -v grep | wc -l"
     )
-    result = subprocess.run(
-        ["jl", "exec", machine, "--", "bash", "-lc", "cd /home/lungscope && " + script],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result = _guard("exec", f"cd /home/lungscope && {script}", "--timeout", "300")
     remaining = (result.stdout or "").strip().splitlines()
     count = remaining[-1] if remaining else "?"
     print(f"remaining project processes: {count}")
 
-    pause = subprocess.run(
-        ["jl", "pause", machine, "--yes"], capture_output=True, text=True, check=False
-    )
+    # `exec` already pauses on the way out; `pause` is idempotent and covers the case where it
+    # did not, so the instance is never left billing because of a crash mid-command.
+    pause = _guard("pause")
     lines = (pause.stdout or pause.stderr or "").strip().splitlines()
     print(lines[-1] if lines else "pause returned nothing")
     return 0

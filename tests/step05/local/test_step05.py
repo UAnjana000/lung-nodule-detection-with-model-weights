@@ -111,10 +111,25 @@ def test_n_nodules_matches_the_nodule_table(name: str) -> None:
 # ---------------------------------------------------------------- the rules
 
 
+def _require_manifest() -> None:
+    """Skip when this machine has no manifest, exactly as :func:`_manifest` does.
+
+    ``assert_no_leakage`` raises ``FileNotFoundError`` rather than skipping, so the tests that
+    call it need to check first; otherwise a workstation without the data mount reports a
+    failure that says nothing about the splits.
+    """
+    from lungscope.data.splits import bundle_series_path, manifest_path
+
+    for path in (manifest_path(), bundle_series_path()):
+        if not Path(path).is_file():
+            pytest.skip(f"{path} is not on this machine; the remote gate has it")
+
+
 def test_no_patient_crosses_a_boundary() -> None:
     """The one rule that matters most: split by patient, never by nodule or series."""
     from lungscope.data.splits import assert_no_leakage
 
+    _require_manifest()
     assert_no_leakage()
 
 
@@ -144,8 +159,10 @@ def test_sizes_are_within_three_points_of_70_15_15() -> None:
 
 def test_no_test_patient_was_in_the_bundles_training_set() -> None:
     """The bundle saw part of LUNA16; a test patient it trained on is not a test patient."""
-    bundle = _bundle()
+    # `_manifest()` skips when the data mount is absent, so resolve it before `_bundle()`,
+    # which raises `FileNotFoundError` instead of skipping.
     manifest = _manifest()
+    bundle = _bundle()
     by_patient = manifest.groupby(manifest["patient_id"].astype(str))["series_uid"].apply(
         lambda series: set(series.astype(str))
     )

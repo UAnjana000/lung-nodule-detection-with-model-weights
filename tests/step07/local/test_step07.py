@@ -544,21 +544,12 @@ def test_the_same_mask_gives_the_same_answer_through_scan_and_roi() -> None:
         assert np.allclose(from_roi[key], from_scan[key]), f"{key} differs between Roi and Scan"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "io.geometry._affine_of(roi) applies direction @ diag(spacing_zyx) without "
-        "FLIP_ZYX_TO_XYZ, while Scan.affine applies it. A ROI's z index therefore moves along "
-        "world x and its x index along world z. Invisible while a mask's centroid lies on the "
-        "grid diagonal (9.5, 9.5, 9.5), which is why every existing gate passes. Step 07 does "
-        "not own io/geometry.py; reported to the parent. Remove this marker when it is fixed."
-    ),
-)
 def test_a_roi_and_its_scan_agree_for_an_off_diagonal_lesion() -> None:
     """A ROI must measure the same as its ``as_scan`` for any lesion, not just a centred one.
 
-    ``strict=True`` so the day the geometry is fixed this test *fails* as an unexpected pass
-    and forces the marker to be removed rather than silently rotting.
+    ``geometry.FLIP_ZYX_TO_XYZ`` regression: ``_affine_of(roi)`` used to reverse the
+    spacing without the axis flip, so a ROI index step could advance along the wrong
+    world axis. A centred lesion hid it; an off-centre one drifted by millimetres.
     """
     from lungscope.io.geometry import Roi, voxel_to_world
     from lungscope.measure import measure_nodule

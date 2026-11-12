@@ -92,9 +92,34 @@ slice positions or a gap in the stack — so the cache agrees with the manifest 
 
 Step 07 (measurement engine, `src/lungscope/measure/geometry.py`) and step 08 (augmentation plus
 augmented-data XML, `configs/augment.yaml`, `src/lungscope/augment/`) are implemented with local
-gates passing: **73 passed, 7 skipped, 1 xfailed** across steps 06–08. The skips are MONAI (the
+gates passing: **74 passed, 7 skipped** across steps 06–08. The skips are MONAI (the
 remote venv has it) and the pylidc/original-XML comparison. `tests/step08/remote/` holds the 4
 tests that need the instance.
+
+### Fixed: `_affine_of(roi)` flipped the wrong axis
+
+`io/geometry.py:_affine_of(roi)` reversed the spacing (`spacing_xyz[::-1]`) instead of applying
+`FLIP_ZYX_TO_XYZ`, while `Scan.affine` did it correctly. The two disagreed for anisotropic voxels:
+a ROI z-index step moved **2.5 mm along world x** instead of z. It was invisible because every
+existing fixture had its mask centroid on the grid diagonal, so the swap cancelled.
+
+The step 07 agent found it and recorded it as an `xfail(strict=True)` rather than editing shared
+geometry. Fixed and the marker removed, so the off-centre ROI-vs-Scan test is now a live
+regression guard. **This is exactly the class of silent geometry bug `ARCHITECTURE.md` section 4
+exists to prevent**, and it is the third one found in this codebase after the mask-affine and
+NIfTI-orientation bugs — all three were invisible to a plausible-looking volume.
+
+### Fixed: `stop_remote.py` bypassed the idle guard
+
+It called `jl exec` directly, leaving an instance able to bill after the work finished. It now
+goes through `scripts/idle_guard.py exec`, which pauses on the way out even on failure.
+
+### Test hygiene: data-mount tests skip instead of failing
+
+`tests/step05/local` reads `data/`; a workstation with no data mount reported 2 errors
+(`FileNotFoundError`) that said nothing about the splits. They now skip like their siblings.
+Both configurations are green: **233 passed, 7 skipped** with the `data/work/` mirror exported as
+`LUNGSCOPE_DATA_DIR`, and **229 passed, 11 skipped** without it.
 
 ## Next action
 

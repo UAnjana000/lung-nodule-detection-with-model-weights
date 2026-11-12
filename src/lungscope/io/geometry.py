@@ -222,10 +222,19 @@ def world_to_voxel_many(scan: Scan | Roi, xyz_mm: np.ndarray) -> np.ndarray:
 
 
 def _affine_of(roi: Roi) -> np.ndarray:
-    """``4x4`` for a ROI. Same ``(z, y, x)`` index order, so the spacing is reversed."""
+    """``4x4`` for a ROI: ``(z, y, x, 1)`` -> ``(x, y, z, 1)`` millimetres.
+
+    Same convention as :attr:`Scan.affine`. The index vector is ``(z, y, x)`` while
+    ``direction`` and ``spacing_xyz`` are in ``(x, y, z)`` order, so the axes must be
+    *flipped*, not reversed. Reversing the spacing alone maps an index step onto the
+    wrong world axis (z index moves along world x) with anisotropic voxels.
+    """
     matrix = np.eye(4, dtype=np.float64)
-    spacing_zyx = np.asarray(roi.spacing_xyz, dtype=np.float64)[::-1]
-    matrix[:3, :3] = np.asarray(roi.direction, dtype=np.float64) @ np.diag(spacing_zyx)
+    matrix[:3, :3] = (
+        np.asarray(roi.direction, dtype=np.float64)
+        @ np.diag(np.asarray(roi.spacing_xyz, dtype=np.float64))
+        @ FLIP_ZYX_TO_XYZ
+    )
     matrix[:3, 3] = np.asarray(roi.origin_xyz, dtype=np.float64)
     return matrix
 
