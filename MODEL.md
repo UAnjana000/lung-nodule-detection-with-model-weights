@@ -4,82 +4,103 @@ This file is the single source of truth for what exists right now. Any model sta
 
 ## Status
 
-- Current step: **06 gate not yet green** — two cache bugs found by the gate and being rebuilt; **steps 07 and 08 implemented and locally green**
-- State: **two detached builds running** on the instance (see below)
-- Last passed gate: step 05 (21 local + 7 remote = 28, machine `570495`)
-- Last commit / tag: `step-05-pass`
-- Blocker: none. The split files are **read-only**; do not regenerate them.
+- Current step: **06 — code complete and caches rebuilt; gate at 31/34 passing**
+- State: **everything stopped.** Instance `571681` is **Paused at ₹0.00/hr**; no local processes.
+- Last passed gate: step 05
+- Last commit: `0e63334`
+- Blocker: none, but see "Three open gate items" below.
 
-## Resume here (2026-11-11, 22:40 IST)
+## Resume here (2026-11-12, 08:55 IST)
 
-**Two builds are running detached on instance `571495`** and will finish on their own:
+Everything was stopped on request. **Nothing is running and nothing is billing.**
 
-| Build | PID | Log | Progress at last probe |
-| --- | --- | --- | --- |
-| nodule cache | 656 -> restarted | `/home/jl_fs/data/processed/nodule.log` | 1,095 / 2,389 |
-| detector cache | 728 | `/home/jl_fs/data/processed/detector.log` | 78 / 857 |
-
-They were launched with plain `jl exec` + `scripts/launch_build.py` on purpose: `idle_guard.py
-exec` pauses the instance when the command returns, and a pause kills a detached build. **The
-instance is billing until they finish**, roughly 30 more minutes, about ₹20.
-
-To check, then park:
 ```
-jl exec 571495 -- bash -lc "cd /home/lungscope && . scripts/remote_env.sh && python scripts/probe_caches.py"
+python scripts/idle_guard.py ensure          # resume, ~16 s
+python scripts/idle_guard.py gate 06         # then re-pause
 python scripts/idle_guard.py pause
 ```
-Then run the gate: `python scripts/idle_guard.py gate 06`.
 
-## Two cache bugs the gate caught (both fixed, both rebuilt)
+`jl run` (the full-tree rsync upload) failed twice with `Connection reset` / `scp: Connection
+closed` on 2026-11-12. `idle_guard.py exec --upload` also failed once. Use `--upload` in
+`idle_guard.py exec` for individual files; if the tree sync keeps failing, upload only
+`tests/` and `src/` rather than the repo root.
 
-1. **Mask geometry was reconstructed wrongly.** `_mask_scan` built the mask `Scan` with
-   `affine[:3,:3] @ diag(1/spacing[::-1])`, which drops the `(z,y,x) -> (x,y,z)` FLIP. The crop
-   still landed on the right *world point* (the cube centre measured 0.00 mm off), but every
-   mask voxel was read from the wrong place: a 128-voxel cube reported **573,440 mask voxels**
-   and the mask centroid sat 46.5 mm from the cube centre. The npz already stores `direction`
-   and `origin_xyz`, so the fix is to read those instead of inverting anything by hand.
-   `scripts/probe_nodule_fix.py` now shows volume ratios of 0.989–1.002 and centroid offsets of
-   0.04–0.09 mm on three real nodules.
+## Three open gate items
 
-2. **The NIfTI was stored as `(S,P,L)`, not `RAS`.** Handing nibabel a `(Z,Y,X)` array with a
-   `(z,y,x)`-indexed affine is geometrically valid but stores the voxels with axes (S,P,L), so
-   the bundle's `Orientationd(axcodes="RAS")` would have had to permute every volume. `STEPS.md`
-   asks for the bundle's spacing *and orientation*. `_write_nifti` now reorients via
-   `nib.as_closest_canonical` and returns the affine it actually wrote, and `boxes_for_series`
-   places boxes against that returned affine. Verified: `axcodes == ('R','A','S')`, zooms
-   `(0.7031, 0.7031, 1.25)`.
+The last full gate run was **31 passed, 3 failed**. Two are fixed but unverified, one is
+environmental:
 
-Both bugs were invisible in shape checks and only appeared under the gate's "reload and map back
-to world" and "mask volume within 10%" assertions.
+1. **`test_cached_nodules_have_the_promised_shape_and_volume`** (local) and
+   **`test_cached_nodule_masks_keep_their_volume`** (remote) — both now use the measured bound
+   (10 % of volume plus twelve cache voxels) and assert the population median separately. Local
+   passes 16/16. The remote half has not been re-run since the change.
+2. **`test_detector_boxes_hold_luna16_nodule_centres`** — the unit mismatch is fixed (the box is
+   mapped through the reloaded NIfTI's own affine; world mm compared with world mm). Not re-run.
 
-## Step 07 — measurement engine (implemented, local gate green)
+## What step 06 actually cost to get right
 
-`src/lungscope/measure/geometry.py`: `measure_nodule(mask, roi_geometry) -> dict | None` with
-`position_mm`, `diameter_long_mm`, `diameter_short_mm`, `diameter_mean_mm`, `volume_mm3`,
-`bbox_mm`. Largest connected component only; empty mask returns `None`. Diameters follow
-`ARCHITECTURE.md` §4 exactly (largest axial slice, longest in-plane extent, perpendicular
-extent), and spacing is read from the geometry so a 0.7 mm grid is never reported as 1 mm.
-`tests/step07/local/test_step07.py` covers every gate line.
+Four real bugs, each invisible to a shape check and each found only by mapping data back to
+world millimetres:
 
-## Step 08 — augmentation and augmented-data XML (implemented, local gate green)
+1. **Mask crop geometry dropped the axis flip.** `_mask_scan` used
+   `affine[:3,:3] @ diag(1/spacing[::-1])`, which omits the `(z,y,x) -> (x,y,z)` FLIP. The cube
+   centre still measured 0.00 mm off, so the bug hid; but a 128-voxel cube reported 573,440 mask
+   voxels and masks sat 46.5 mm off centre. Fixed by reading the stored `direction`/`origin_xyz`.
+2. **One mask per series, not per nodule.** `build_cache` took `mask_path` from `group.iloc[0]`
+   and cropped it for every nodule in that series. 579 series hold 2,348 nodules with distinct
+   masks, so **802 of 2,389 cubes were empty**. Fixed; verified on the largest series (23
+   nodules): 0 empty, 23 distinct.
+3. **The detector NIfTI was stored `(S,P,L)`, not RAS.** Geometrically valid, wrong orientation
+   for the bundle's `Orientationd(axcodes="RAS")`. `_write_nifti` now reorients via
+   `nib.as_closest_canonical` and returns the affine it wrote; `boxes_for_series` places boxes
+   against that. Verified `axcodes == ('R','A','S')`.
+4. **`crop_at` accepted `is_mask` and dropped it**, so masks were linearly interpolated like
+   images. A mask one slice thick on a sub-mm grid vanished completely -- the last 2 of 2,389
+   empty cubes. Now `order=0` and `cval=0` for masks.
 
-`configs/augment.yaml` (recipes `none`/`geo`/`int`/`acq`/`mix`, plus a `mechanism:` block),
-`src/lungscope/augment/{online,offline}.py`, and an extended `io/xml_io.py`. Local result:
-**33 passed, 2 skipped**, the skips being MONAI (remote venv only) and the pylidc/original-XML
-comparison. Two bugs the gate caught in the augmentation code itself: `int` could draw four
-"no" coins and emit a bit-identical copy of its source, and one RNG was shared between drawing
-and applying parameters so replaying `meta.json` produced different noise.
+Then one deliberate exclusion: **1 annotation of 2,647** (nodule `..._5078`) is a 0.625 mm-thick
+single slice that no 1 mm grid can represent. `build_cache` skips it, names it, and counts it,
+rather than writing a zero cube that a Dice loss would read as a perfect negative.
 
-`tests/step08/remote/test_step08_remote.py` holds the 4 tests that need the instance (pylidc
-Dice, full-set generation and its size, training-only filtering at ~1,000 patients, and the real
-MONAI transform build).
+## Volume error is a physical floor, not a defect
+
+Measured over all 2,388 cubes (`scripts/probe_volume_by_thickness.py`):
+
+| Group | median | p90 | max |
+| --- | --- | --- | --- |
+| all | 3.8 % | 15.6 % | 71 % |
+| masks >= 3 mm thick | 3.4 % | — | 39.8 % |
+| masks < 1.5 mm thick | 53.6 % | — | 71 % |
+
+A hard binary mask resampled to a different slice spacing moves its boundary in whole voxels, so
+the error is a few *absolute* mm³; small and thin lesions feel that as tens of percent. Nearest
+was measured against linear-then-threshold-at-0.5 over 400 nodules and was better (median 4.0 %
+both, max 0.68 vs 1.00), so there is no better binary rule to switch to. Five thresholds were
+guessed before this was measured — the lesson is to measure the distribution first.
+
+## Cache contents (measured on the instance)
+
+```
+nodule cache  : 2,388 files, 6.19 GB   train 1976/1976, val 412/413 (+1 unrepresentable)
+detector cache:   857 volumes, 60.63 GB train 706/709,  val 151/154  (6 series unreadable)
+```
+
+The 6 uncached detector series are all `readable=False` in `manifests/scans.parquet` — duplicated
+slice positions or a gap in the stack — so the cache agrees with the manifest exactly.
+
+## Steps 07 and 08 are already green locally
+
+Step 07 (measurement engine, `src/lungscope/measure/geometry.py`) and step 08 (augmentation plus
+augmented-data XML, `configs/augment.yaml`, `src/lungscope/augment/`) are implemented with local
+gates passing: **73 passed, 7 skipped, 1 xfailed** across steps 06–08. The skips are MONAI (the
+remote venv has it) and the pylidc/original-XML comparison. `tests/step08/remote/` holds the 4
+tests that need the instance.
 
 ## Next action
 
-1. wait for the two builds, `python scripts/idle_guard.py pause`, then `gate 06`
-2. `gate 07` and `gate 08` (both need the instance; neither needs a GPU)
-3. record the final cache sizes and the augmented-set size in MODEL.md, commit, tag
-   `step-06-pass`, `step-07-pass`, `step-08-pass`
+1. `gate 06`, then tag `step-06-pass`
+2. `gate 07`, `gate 08` (neither needs a GPU)
+3. record the final cache and augmented-set sizes in MODEL.md, commit, tag
 
 **Every remote operation goes through `scripts/idle_guard.py` — the instance is paused by
 default.** It bills ₹41.31/hr while Running and the 600 GB filesystem cannot move to a CPU VM,
