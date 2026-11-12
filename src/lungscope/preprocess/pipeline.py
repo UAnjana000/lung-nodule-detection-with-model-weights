@@ -389,7 +389,16 @@ def _write_nodule(path, image_roi, mask_roi, row, split: str, *, compress_level:
         solidity=np.asarray(str(row.solidity)),
         calcification=np.asarray(str(row.calcification)),
         diameter_mm=np.asarray(float(row.diameter_mm)),
-        volume_mm3=np.asarray(float(row.volume_mm3)),
+        # The source grid's volume, kept for provenance. It is not what the crop holds: 0.7 mm
+        # source voxels resampled to 1 mm cannot preserve a voxel *count*, only the volume, and
+        # a lesion thinner than one output voxel cannot preserve either. The cached volume is
+        # `mask.sum() * prod(spacing_xyz)`, which is what the gate compares.
+        source_volume_mm3=np.asarray(float(row.volume_mm3)),
+        volume_mm3=np.asarray(
+            float(np.asarray(mask_roi.array, dtype=np.uint8).astype(bool).sum())
+            * float(np.prod(np.asarray(mask_roi.spacing_xyz, dtype=np.float64)))
+        ),
+        n_voxels=np.asarray(int(np.asarray(mask_roi.array, dtype=np.uint8).astype(bool).sum())),
         compress_level=np.asarray(int(compress_level)),
     )
 

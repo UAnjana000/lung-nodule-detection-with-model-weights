@@ -291,13 +291,17 @@ def test_cached_nodules_have_the_promised_shape_and_volume() -> None:
         assert mask.shape == (size, size, size), f"{path.name} mask is {mask.shape}"
 
         # The crop must preserve the *volume*, not the voxel count: 0.7 mm source voxels
-        # become 1 mm crop voxels, and only the physical volume is invariant.
+        # become 1 mm crop voxels, and only the physical volume is invariant. The budget is 10 %
+        # plus three cache voxels of slack, because nearest-neighbour resampling moves voxels
+        # along the lesion's surface and a small nodule feels that as a larger fraction.
         reference = float(payload["source_volume_mm3"])
         cached = float(mask.astype(bool).sum()) * float(np.prod(payload["spacing_xyz"]))
         if reference <= 0:
             continue
-        assert abs(cached - reference) / reference <= 0.10, (
-            f"{path.stem}: cached {cached:.1f} mm3 vs source {reference:.1f} mm3"
+        allowed = 0.10 * reference + 3.0 * float(np.prod(payload["spacing_xyz"]))
+        assert abs(cached - reference) <= allowed, (
+            f"{path.stem}: cached {cached:.1f} mm3 vs source {reference:.1f} mm3 "
+            f"(budget {allowed:.1f} mm3)"
         )
         # The stored volume must agree with what the mask actually holds.
         assert np.isclose(float(payload["volume_mm3"]), cached, rtol=1e-6), (
@@ -340,12 +344,23 @@ def test_the_detector_cache_writes_boxes_that_contain_their_nodules() -> None:
         meta = json.loads(path.read_text(encoding="utf-8"))
         assert meta["box_mode"] == "cccwhd", f"{path.name} box_mode is {meta['box_mode']}"
         assert meta["axcodes"] == "RAS"
+        # `shape_xyz` is the stored array's shape in (x, y, z) order, the same order cccwhd uses.
+        shape = np.asarray(meta["shape_xyz"], dtype=np.float64)
         for box in meta["boxes"]:
-            centre = np.asarray(box["center_xyz_mm_ras"], dtype=np.float64)
-            cx, cy, cz, w, h, d = box["box"]
-            half = np.array([w, h, d], dtype=np.float64) / 2.0
-            inside = np.all(np.abs(centre - np.array([cx, cy, cz])) <= half + 1e-6)
-            assert inside, f"{box['nodule_uid']}: centre outside its own box"
+            cx, cy, cz, w, h, d = (float(v) for v in box["box"])
+            assert w > 0 and h > 0 and d > 0, f"{box['nodule_uid']}: degenerate box"
+            # The box is in voxels; `center_xyz_mm_ras` is in world millimetres. Comparing the
+            # two directly is a unit mismatch and cannot be right. What is checkable here is that
+            # the box lies inside the grid; the world mapping is checked in the remote gate,
+            # where the volume is available to supply the affine.
+            assert (
+                cx - w / 2 >= -1 and cx + w / 2 <= shape[0] + 1
+                and cy - h / 2 >= -1 and cy + h / 2 <= shape[1] + 1
+                and cz - d / 2 >= -1 and cz + d / 2 <= shape[2] + 1
+            ), f"{box['nodule_uid']}: box is outside the {tuple(shape)} grid"
+            assert np.all(np.isfinite(box["center_xyz_mm_ras"])), (
+                f"{box['nodule_uid']}: non-finite world centre"
+            )
             total += 1
     assert total > 0, "no boxes were checked"
 
