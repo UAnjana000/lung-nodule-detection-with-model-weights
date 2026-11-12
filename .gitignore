@@ -16,6 +16,10 @@ secrets.*
 service-account*.json
 .netrc
 .pylidcrc
+# Drive copy credentials. They live outside the repo; these names are blocked
+# if a copy is ever placed inside it. Never commit rclone.conf or colab_token.txt.
+rclone.conf
+colab_token.txt
 .jarvislabs/
 .jl/
 .kaggle/

@@ -55,6 +55,8 @@ SECRET_PATTERNS = (
     "service-account*.json",
     ".netrc",
     ".pylidcrc",
+    "rclone.conf",
+    "colab_token.txt",
 )
 # Directories whose whole contents are secret material.
 SECRET_DIR_PREFIXES = (

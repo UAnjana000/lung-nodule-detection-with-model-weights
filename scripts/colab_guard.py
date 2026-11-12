@@ -1,0 +1,662 @@
+"""Guard every Google Colab session so no CPU or GPU runtime is left billing.
+
+Mirrors ``scripts/idle_guard.py`` for the Colab compute handover:
+
+    python scripts/colab_guard.py status
+    python scripts/colab_guard.py stop-all
+    python scripts/colab_guard.py exec "nvidia-smi" --gpu L4
+    python scripts/colab_guard.py gate 06
+    python scripts/colab_guard.py job lungscope.train.segmenter -- --config configs/segmenter.yaml
+
+Every ``exec``, ``gate``, and ``job`` allocates an isolated session state file
+(``~/.config/colab-cli/guard_<name>.json``), uploads a clean source archive and
+(optionally) ``%APPDATA%\\rclone\\rclone.conf`` outside the repo, streams the command
+output live, and tears down both the local session and the server-side assignment
+inside a ``finally`` block. Standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+SKIP_TOP_DIRS = {
+    ".git",
+    ".venv",
+    "venv",
+    "env",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    "data",
+    "datasets",
+    "runs",
+    "checkpoints",
+    "storage",
+    "uploads",
+    "wandb",
+}
+SKIP_NAMES = {
+    ".env",
+    "rclone.conf",
+    "colab_token.txt",
+    "gdrive_client.txt",
+}
+SKIP_SUFFIXES = {
+    ".dcm",
+    ".mhd",
+    ".raw",
+    ".zraw",
+    ".nii",
+    ".gz",
+    ".npz",
+    ".npy",
+    ".h5",
+    ".zip",
+    ".tar",
+    ".pyc",
+    ".pyo",
+}
+
+
+class ColabGuardError(RuntimeError):
+    """A ``colab`` CLI invocation failed."""
+
+
+def find_colab_exe() -> str:
+    """Locate ``colab`` on PATH or in the standard Python 3.13 user Scripts directory."""
+    found = shutil.which("colab")
+    if found:
+        return found
+    appdata = os.environ.get("APPDATA", "")
+    candidates = [
+        Path(appdata) / "Python" / "Python313" / "Scripts" / "colab.exe",
+        Path.home() / "AppData" / "Roaming" / "Python" / "Python313" / "Scripts" / "colab.exe",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    raise ColabGuardError("colab CLI executable not found on PATH or APPDATA Scripts")
+
+
+def _state_file(session_name: str) -> Path:
+    cfg_dir = Path.home() / ".config" / "colab-cli"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    return cfg_dir / f"guard_{session_name}.json"
+
+
+def _colab_argv(state_file: Path | None, *args: str) -> list[str]:
+    argv = [find_colab_exe(), "--auth=oauth2"]
+    if state_file is not None:
+        argv.extend(["--config", str(state_file)])
+    argv.extend(args)
+    return argv
+
+
+def _run_capture(argv: list[str], timeout: int = 600, check: bool = True) -> tuple[int, str, str]:
+    try:
+        done = subprocess.run(  # noqa: S603 - fixed argv
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except subprocess.TimeoutExpired as exc:
+        if check:
+            raise ColabGuardError(f"`{' '.join(argv[:5])} ...` timed out after {timeout}s") from exc
+        return -1, "", f"TimeoutExpired after {timeout}s"
+    if check and done.returncode != 0:
+        detail = (done.stderr or done.stdout or "").strip()
+        raise ColabGuardError(f"`{' '.join(argv[:5])} ...` failed ({done.returncode}): {detail}")
+    return done.returncode, done.stdout or "", done.stderr or ""
+
+
+def usage_text() -> str:
+    _, out, _ = _run_capture(_colab_argv(None, "usage"), timeout=120)
+    return out.strip()
+
+
+def sessions_text() -> str:
+    _, out, _ = _run_capture(_colab_argv(None, "sessions"), timeout=120)
+    return out.strip()
+
+
+def unassign_endpoint(endpoint: str) -> None:
+    """Ensure a server-side endpoint is unassigned even if local session state was lost."""
+    if not endpoint:
+        return
+    code = (
+        "import sys\n"
+        "from colab_cli.common import state\n"
+        "ep = sys.argv[1]\n"
+        "by_ep = {a.endpoint for a in state.client.list_assignments()}\n"
+        "if ep in by_ep:\n"
+        "    state.client.unassign(ep)\n"
+        "    print('unassigned', ep)\n"
+    )
+    for launcher in (["py", "-3.13", "-c", code, endpoint], [sys.executable, "-c", code, endpoint]):
+        try:
+            res = subprocess.run(  # noqa: S603
+                launcher, capture_output=True, text=True, timeout=60, check=False
+            )
+            if res.returncode == 0:
+                if res.stdout.strip():
+                    print(res.stdout.strip(), file=sys.stderr)
+                return
+        except FileNotFoundError:
+            continue
+
+
+def stop_all_assignments() -> int:
+    """Stop all tracked sessions and unassign every server-side assignment (including [?] orphans)."""
+    cfg_dir = Path.home() / ".config" / "colab-cli"
+    if cfg_dir.is_dir():
+        for sf in sorted(cfg_dir.glob("*.json")):
+            if sf.name in {"settings.json"}:
+                continue
+            try:
+                data = json.loads(sf.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if isinstance(data, dict):
+                for name in list(data.keys()):
+                    _run_capture(_colab_argv(sf, "stop", "-s", str(name)), timeout=120, check=False)
+
+    code = (
+        "from colab_cli.common import state\n"
+        "items = state.client.list_assignments()\n"
+        "for a in items:\n"
+        "    state.client.unassign(a.endpoint)\n"
+        "    print('unassigned', a.endpoint, a.accelerator.value, a.variant.name)\n"
+        "left = state.client.list_assignments()\n"
+        "print('remaining_assignments', len(left))\n"
+    )
+    for launcher in (["py", "-3.13", "-c", code], [sys.executable, "-c", code]):
+        try:
+            res = subprocess.run(launcher, capture_output=True, text=True, timeout=120, check=False)  # noqa: S603
+            if res.returncode == 0:
+                if res.stdout.strip():
+                    print(res.stdout.strip())
+                break
+        except FileNotFoundError:
+            continue
+    print(usage_text())
+    return 0
+
+
+def build_repo_tarball() -> Path:
+    """Create a clean temporary .tar.gz of repo code/configs with LF shell scripts."""
+    fd, tmp_name = tempfile.mkstemp(prefix="lungscope_repo_", suffix=".tar.gz")
+    os.close(fd)
+    tar_path = Path(tmp_name)
+
+    with tarfile.open(tar_path, "w:gz") as tf:
+        for root, dirs, files in os.walk(REPO_ROOT):
+            rel_root = Path(root).relative_to(REPO_ROOT)
+            if rel_root == Path("."):
+                dirs[:] = [d for d in dirs if d not in SKIP_TOP_DIRS]
+            else:
+                dirs[:] = [d for d in dirs if d not in {"__pycache__", ".pytest_cache"}]
+
+            for fname in sorted(files):
+                if fname in SKIP_NAMES or fname.startswith(".env."):
+                    continue
+                fpath = Path(root) / fname
+                rel_posix = fpath.relative_to(REPO_ROOT).as_posix()
+                # Allow tracked LFS model_weights/*.pt when present, skip generated binaries elsewhere
+                if not rel_posix.startswith("model_weights/"):
+                    if fpath.suffix.lower() in SKIP_SUFFIXES:
+                        continue
+                raw = fpath.read_bytes()
+                if fpath.suffix.lower() in {".sh", ".bash", ".py", ".yaml", ".yml", ".toml", ".cfg"}:
+                    raw = raw.replace(b"\r\n", b"\n")
+                info = tarfile.TarInfo(name=rel_posix)
+                info.size = len(raw)
+                info.mtime = int(fpath.stat().st_mtime)
+                info.mode = 0o755 if fpath.suffix.lower() in {".sh", ".bash"} else 0o644
+                tf.addfile(info, io.BytesIO(raw))
+    return tar_path
+
+
+def _read_endpoint(state_file: Path, session_name: str) -> str:
+    if not state_file.is_file():
+        return ""
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        return str((data.get(session_name) or {}).get("endpoint") or "")
+    except Exception:
+        return ""
+
+
+def create_session(session_name: str, gpu: str | None, high_mem: bool) -> tuple[Path, str]:
+    state_file = _state_file(session_name)
+    args = ["new", "-s", session_name]
+    if gpu:
+        args.extend(["--gpu", gpu])
+    if high_mem:
+        args.append("--high-mem")
+    _, out, err = _run_capture(_colab_argv(state_file, *args), timeout=600, check=True)
+    endpoint = _read_endpoint(state_file, session_name)
+    hw = f"GPU:{gpu.upper()}" if gpu else ("CPU-HighMem" if high_mem else "CPU")
+    print(f"[colab_guard] allocated session={session_name} endpoint={endpoint} hw={hw}", file=sys.stderr)
+    if (out or err).strip():
+        for line in (out + "\n" + err).splitlines():
+            if line.strip():
+                print(f"  {line.strip()}", file=sys.stderr)
+    return state_file, endpoint
+
+
+def stop_session(session_name: str, state_file: Path, endpoint: str = "") -> None:
+    ep = endpoint or _read_endpoint(state_file, session_name)
+    _run_capture(_colab_argv(state_file, "stop", "-s", session_name), timeout=180, check=False)
+    if ep:
+        unassign_endpoint(ep)
+    try:
+        state_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+    print(f"[colab_guard] stopped session={session_name} endpoint={ep}", file=sys.stderr)
+
+
+def _exec_python_file(state_file: Path, session_name: str, py_file: Path, timeout_sec: int = 0) -> int:
+    """Stream `colab exec -s <name> --timeout 0 -f <py_file>` live and parse marker exit code."""
+    argv = _colab_argv(
+        state_file,
+        "exec",
+        "-s",
+        session_name,
+        "--timeout",
+        str(timeout_sec),
+        "-f",
+        str(py_file),
+    )
+    proc = subprocess.Popen(  # noqa: S603
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    marker_code: int | None = None
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        if line.startswith("__COLAB_GUARD_EXIT__="):
+            try:
+                marker_code = int(line.strip().split("=", 1)[1])
+            except ValueError:
+                marker_code = 1
+        else:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+    rc = proc.wait()
+    if marker_code is not None:
+        return marker_code
+    return rc
+
+
+def sync_and_prepare(
+    state_file: Path,
+    session_name: str,
+    *,
+    sync_repo: bool = True,
+    upload_rclone: bool = True,
+) -> None:
+    tar_path: Path | None = None
+    try:
+        if sync_repo:
+            tar_path = build_repo_tarball()
+            _run_capture(
+                _colab_argv(
+                    state_file,
+                    "upload",
+                    "-s",
+                    session_name,
+                    str(tar_path),
+                    "/content/_lungscope_repo.tar.gz",
+                ),
+                timeout=600,
+                check=True,
+            )
+        if upload_rclone:
+            conf = Path(os.environ.get("APPDATA", "")) / "rclone" / "rclone.conf"
+            if conf.is_file():
+                _run_capture(
+                    _colab_argv(
+                        state_file,
+                        "upload",
+                        "-s",
+                        session_name,
+                        str(conf),
+                        "/content/_rclone_tmp.conf",
+                    ),
+                    timeout=180,
+                    check=True,
+                )
+
+        setup_code = """
+import os, shutil, tarfile
+from pathlib import Path
+
+repo_tar = Path("/content/_lungscope_repo.tar.gz")
+if repo_tar.is_file():
+    target = Path("/content/lungscope")
+    target.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(repo_tar, "r:gz") as tf:
+        try:
+            tf.extractall(target, filter="data")
+        except TypeError:
+            tf.extractall(target)
+    repo_tar.unlink(missing_ok=True)
+
+rclone_tmp = Path("/content/_rclone_tmp.conf")
+if rclone_tmp.is_file():
+    dst_dir = Path("/root/.config/rclone")
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(dst_dir, 0o700)
+    dst = dst_dir / "rclone.conf"
+    shutil.move(str(rclone_tmp), str(dst))
+    os.chmod(dst, 0o600)
+
+print("__COLAB_GUARD_EXIT__=0")
+"""
+        fd, setup_py = tempfile.mkstemp(prefix="colab_setup_", suffix=".py")
+        os.close(fd)
+        setup_path = Path(setup_py)
+        try:
+            setup_path.write_text(setup_code, encoding="utf-8")
+            rc = _exec_python_file(state_file, session_name, setup_path, timeout_sec=0)
+            if rc != 0:
+                raise ColabGuardError(f"remote setup failed with code {rc}")
+        finally:
+            setup_path.unlink(missing_ok=True)
+    finally:
+        if tar_path is not None:
+            tar_path.unlink(missing_ok=True)
+
+
+def run_remote_shell(state_file: Path, session_name: str, shell_command: str, poll_sec: float = 15.0) -> int:
+    """Launch `shell_command` detached in the VM and poll logs in short ticks.
+
+    A single long `colab exec` WebSocket drops after ~55 minutes because Colab's
+    runtime proxy token (`tokenExpiresInSeconds=3600`) is only refreshed when a
+    new CLI invocation calls `state.get_session()`. Launching detached and polling
+    every `poll_sec` seconds keeps the proxy token fresh across multi-hour runs
+    and survives transient network blips without killing the in-VM job.
+    """
+    job_id = uuid.uuid4().hex[:8]
+    log_file = f"/tmp/_ls_job_{job_id}.log"
+    rc_file = f"/tmp/_ls_job_{job_id}.rc"
+    pid_file = f"/tmp/_ls_job_{job_id}.pid"
+    sh_file = f"/tmp/_ls_job_{job_id}.sh"
+
+    launch_code = f"""
+import subprocess
+from pathlib import Path
+
+sh = Path({sh_file!r})
+sh.write_text(
+    "#!/usr/bin/env bash\\n"
+    "cd /content/lungscope\\n"
+    + {shell_command!r} + "\\n"
+    "rc=$?\\n"
+    f"echo $rc > {rc_file}\\n"
+    "exit $rc\\n",
+    encoding="utf-8",
+)
+sh.chmod(0o755)
+with open({log_file!r}, "wb") as out:
+    proc = subprocess.Popen(
+        ["bash", str(sh)],
+        stdin=subprocess.DEVNULL,
+        stdout=out,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+Path({pid_file!r}).write_text(str(proc.pid), encoding="utf-8")
+print("__COLAB_GUARD_EXIT__=0", flush=True)
+"""
+    fd, launch_py = tempfile.mkstemp(prefix="colab_launch_", suffix=".py")
+    os.close(fd)
+    launch_path = Path(launch_py)
+    try:
+        launch_path.write_text(launch_code, encoding="utf-8")
+        rc = _exec_python_file(state_file, session_name, launch_path, timeout_sec=120)
+        if rc != 0:
+            raise ColabGuardError(f"failed to launch detached command (code {rc})")
+    finally:
+        launch_path.unlink(missing_ok=True)
+
+    offset = 0
+    consecutive_errors = 0
+    fd_p, poll_py = tempfile.mkstemp(prefix="colab_poll_", suffix=".py")
+    os.close(fd_p)
+    poll_path = Path(poll_py)
+    try:
+        while True:
+            poll_code = f"""
+import base64, json
+from pathlib import Path
+
+log_p = Path({log_file!r})
+rc_p = Path({rc_file!r})
+off = {offset}
+chunk = b""
+if log_p.is_file():
+    with log_p.open("rb") as fh:
+        fh.seek(off)
+        chunk = fh.read(512 * 1024)
+        new_off = fh.tell()
+else:
+    new_off = off
+
+done_rc = None
+if rc_p.is_file() and len(chunk) == 0:
+    try:
+        done_rc = int(rc_p.read_text(encoding="utf-8").strip())
+    except ValueError:
+        done_rc = 1
+
+payload = {{
+    "offset": new_off,
+    "b64": base64.b64encode(chunk).decode("ascii"),
+    "rc": done_rc,
+}}
+print("__POLL_JSON__=" + json.dumps(payload), flush=True)
+"""
+            poll_path.write_text(poll_code, encoding="utf-8")
+            argv = _colab_argv(
+                state_file, "exec", "-s", session_name, "--timeout", "120", "-f", str(poll_path)
+            )
+            code, out, err = _run_capture(argv, timeout=180, check=False)
+            parsed = None
+            for line in (out or "").splitlines():
+                if line.startswith("__POLL_JSON__="):
+                    try:
+                        parsed = json.loads(line.split("=", 1)[1])
+                    except json.JSONDecodeError:
+                        parsed = None
+            if parsed is None:
+                consecutive_errors += 1
+                detail = (err or out or "").strip()[-300:]
+                print(
+                    f"[colab_guard] poll warning ({consecutive_errors}/6): code={code} {detail}",
+                    file=sys.stderr,
+                )
+                if consecutive_errors >= 6:
+                    raise ColabGuardError(f"lost contact with session {session_name} after 6 retries")
+                time.sleep(min(30.0, poll_sec * consecutive_errors))
+                continue
+
+            consecutive_errors = 0
+            raw_bytes = b""
+            if parsed.get("b64"):
+                import base64 as _b64
+
+                raw_bytes = _b64.b64decode(parsed["b64"])
+            if raw_bytes:
+                sys.stdout.write(raw_bytes.decode("utf-8", errors="replace"))
+                sys.stdout.flush()
+            offset = int(parsed["offset"])
+
+            if parsed["rc"] is not None:
+                return int(parsed["rc"])
+
+            # If chunk hit 512 KB cap, drain immediately without sleeping
+            if len(raw_bytes) < 512 * 1024:
+                time.sleep(poll_sec)
+    finally:
+        poll_path.unlink(missing_ok=True)
+
+
+def _with_stop(
+    session_name: str,
+    gpu: str | None,
+    high_mem: bool,
+    keep: bool,
+    body,
+) -> int:
+    print(f"[colab_guard] start usage:\n{usage_text()}", file=sys.stderr)
+    t0 = time.monotonic()
+    state_file, endpoint = create_session(session_name, gpu=gpu, high_mem=high_mem)
+    try:
+        return body(state_file, session_name)
+    finally:
+        elapsed = time.monotonic() - t0
+        if keep:
+            print(
+                f"[colab_guard] --keep set; session={session_name} endpoint={endpoint} left running "
+                f"after {elapsed:.1f}s",
+                file=sys.stderr,
+            )
+        else:
+            stop_session(session_name, state_file, endpoint=endpoint)
+            print(
+                f"[colab_guard] elapsed={elapsed:.1f}s end usage:\n{usage_text()}",
+                file=sys.stderr,
+            )
+
+
+def _default_name(prefix: str) -> str:
+    return f"{prefix}-{uuid.uuid4().hex[:6]}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("status", help="print active Colab sessions and compute unit usage")
+    sub.add_parser("stop-all", help="stop all tracked sessions and unassign all server-side runtimes")
+
+    p_exec = sub.add_parser("exec", help="allocate -> sync -> run shell command -> always stop")
+    p_exec.add_argument("shell_command", help="bash -lc command run inside /content/lungscope")
+    p_exec.add_argument("--gpu", default=None, help="optional GPU type (e.g. L4, T4, A100)")
+    p_exec.add_argument("--high-mem", action="store_true", help="request High-RAM shape")
+    p_exec.add_argument("--session", default=None, help="explicit session name")
+    p_exec.add_argument("--no-sync", action="store_true", help="skip repo tarball upload")
+    p_exec.add_argument("--no-rclone", action="store_true", help="skip rclone.conf upload")
+    p_exec.add_argument("--keep", action="store_true", help="do not stop session on exit (debug only)")
+
+    p_gate = sub.add_parser("gate", help="allocate -> sync -> run colab_gate.sh NN -> always stop")
+    p_gate.add_argument("step", help="step number, e.g. 06")
+    p_gate.add_argument("--gpu", default=None, help="optional GPU type (default: CPU)")
+    p_gate.add_argument("--high-mem", action="store_true", help="request High-RAM shape")
+    p_gate.add_argument("--setup", default="", help="shell command run before colab_gate.sh")
+
+    p_job = sub.add_parser("job", help="allocate -> sync -> run colab_job.sh <module> -> always stop")
+    p_job.add_argument("module", help="python module, e.g. lungscope.train.segmenter")
+    p_job.add_argument("--gpu", default=None, help="optional GPU type")
+    p_job.add_argument("--high-mem", action="store_true", help="request High-RAM shape")
+    p_job.add_argument("--setup", default="", help="shell command run before colab_job.sh")
+    p_job.add_argument("--pull", action="append", default=[], help="remote:local file pair to download before stop")
+    p_job.add_argument("args", nargs=argparse.REMAINDER, help="arguments after --")
+
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "status":
+            print(sessions_text())
+            print("---")
+            print(usage_text())
+            return 0
+
+        if args.command == "stop-all":
+            return stop_all_assignments()
+
+        if args.command == "exec":
+            name = args.session or _default_name("ls-exec")
+
+            def body(sf: Path, sname: str) -> int:
+                sync_and_prepare(
+                    sf,
+                    sname,
+                    sync_repo=not args.no_sync,
+                    upload_rclone=not args.no_rclone,
+                )
+                return run_remote_shell(sf, sname, args.shell_command)
+
+            return _with_stop(name, args.gpu, args.high_mem, args.keep, body)
+
+        if args.command == "gate":
+            name = _default_name(f"ls-gate{int(args.step):02d}")
+
+            def body(sf: Path, sname: str) -> int:
+                sync_and_prepare(sf, sname)
+                cmd = f"bash scripts/colab_gate.sh {shlex.quote(str(args.step))}"
+                if args.setup:
+                    cmd = f"{args.setup} && {cmd}"
+                return run_remote_shell(sf, sname, cmd)
+
+            return _with_stop(name, args.gpu, args.high_mem, False, body)
+
+        if args.command == "job":
+            name = _default_name("ls-job")
+            extra = [a for a in args.args if a != "--"]
+
+            def body(sf: Path, sname: str) -> int:
+                sync_and_prepare(sf, sname)
+                extra_q = " ".join(shlex.quote(a) for a in extra)
+                cmd = f"bash scripts/colab_job.sh {shlex.quote(args.module)} {extra_q}".strip()
+                if args.setup:
+                    cmd = f"{args.setup} && {cmd}"
+                rc = run_remote_shell(sf, sname, cmd)
+                for pair in args.pull:
+                    remote_p, _, local_p = pair.partition(":")
+                    if remote_p and local_p:
+                        Path(local_p).parent.mkdir(parents=True, exist_ok=True)
+                        _run_capture(
+                            _colab_argv(sf, "download", "-s", sname, remote_p, local_p),
+                            timeout=1800,
+                            check=False,
+                        )
+                return rc
+
+            return _with_stop(name, args.gpu, args.high_mem, False, body)
+
+    except ColabGuardError as exc:
+        print(f"[colab_guard] error: {exc}", file=sys.stderr)
+        return 1
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

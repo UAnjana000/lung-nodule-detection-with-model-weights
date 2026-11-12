@@ -49,22 +49,35 @@ def main(argv: list[str] | None = None) -> int:
         choices=["train", "val"],
         help="repeatable; defaults to every split preprocess.yaml lists",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="worker processes (defaults to automatic multi-core scaling)",
+    )
     args = parser.parse_args(argv)
 
     if args.what == "report":
         return report()
 
     from lungscope.config import get_config
-    from lungscope.preprocess.pipeline import build_cache, build_detector_cache
+    from lungscope.preprocess.pipeline import (
+        build_both_caches,
+        build_cache,
+        build_detector_cache,
+    )
 
     splits = tuple(args.split) if args.split else get_config().cache_splits
     for split in splits:
-        if args.what in ("nodule", "all"):
+        if args.what == "all":
+            print(f"== combined nodule + detector caches: {split} ==")
+            build_both_caches(split, workers=args.workers)
+        elif args.what == "nodule":
             print(f"== nodule cache: {split} ==")
-            build_cache(split)
-        if args.what in ("detector", "all"):
+            build_cache(split, workers=args.workers)
+        elif args.what == "detector":
             print(f"== detector cache: {split} ==")
-            build_detector_cache(split)
+            build_detector_cache(split, workers=args.workers)
     return report()
 
 

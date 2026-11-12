@@ -13,13 +13,71 @@ Conventions, from `ARCHITECTURE.md` §4:
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import json
+import multiprocessing as mp
+import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
 from lungscope.config import get_config
 from lungscope.io.geometry import Roi, Scan, crop_roi
+
+
+def _available_ram_gb() -> float | None:
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.is_file():
+        return None
+    try:
+        values: dict[str, int] = {}
+        for line in meminfo.read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].endswith(":"):
+                values[parts[0][:-1]] = int(parts[1])
+        kb = values.get("MemAvailable") or values.get("MemTotal")
+        return (kb / (1024.0 * 1024.0)) if kb else None
+    except OSError:
+        return None
+
+
+def _resolve_workers(
+    requested: int | None,
+    n_tasks: int,
+    *,
+    min_tasks_for_pool: int = 4,
+    gb_per_worker: float = 2.0,
+    max_default: int = 12,
+) -> int:
+    if n_tasks < min_tasks_for_pool:
+        return 1
+    if requested is None:
+        env_val = os.environ.get("LUNGSCOPE_WORKERS", "").strip()
+        if env_val.isdigit() and int(env_val) > 0:
+            requested = int(env_val)
+    if requested is not None:
+        return max(1, min(int(requested), n_tasks))
+    cpus = max(1, min(os.cpu_count() or 1, max_default))
+    ram_gb = _available_ram_gb()
+    if ram_gb is not None:
+        cpus = min(cpus, max(1, int(ram_gb // gb_per_worker)))
+    return max(1, min(cpus, n_tasks))
+
+
+def _init_cache_worker(data_dir: str | None) -> None:
+    for var in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS",
+    ):
+        os.environ.setdefault(var, "1")
+    if data_dir:
+        os.environ["LUNGSCOPE_DATA_DIR"] = data_dir
+        from lungscope.settings import reload_settings
+
+        reload_settings()
 
 #: Keys written into every nodule cache file. The gate reads them by name.
 NODULE_CACHE_KEYS = (
@@ -233,7 +291,112 @@ def nodule_cache_path(nodule_uid: str) -> Path:
     return get_config().cache_dir("nodule") / f"{nodule_uid}.npz"
 
 
-def build_cache(split: str) -> None:
+def _row_to_nodule_item(row) -> dict:
+    return {
+        "nodule_uid": str(row.nodule_uid),
+        "series_uid": str(row.series_uid),
+        "patient_id": str(row.patient_id),
+        "mask_path": str(row.mask_path),
+        "center_x_mm": float(row.center_x_mm),
+        "center_y_mm": float(row.center_y_mm),
+        "center_z_mm": float(row.center_z_mm),
+        "solidity": str(row.solidity),
+        "calcification": str(row.calcification),
+        "diameter_mm": float(row.diameter_mm),
+        "volume_mm3": float(row.volume_mm3),
+    }
+
+
+def _crop_nodules_from_scan(
+    scan: Scan,
+    series_uid: str,
+    pending_items: list[dict],
+    split: str,
+    config,
+) -> tuple[int, int, int, list[str]]:
+    written = failed = unrepresentable = 0
+    logs: list[str] = []
+    for item in pending_items:
+        row = SimpleNamespace(**item)
+        # Each nodule has its *own* mask file. Reading one mask per series and reusing it --
+        # which the first version did via `group.iloc[0]` -- crops the wrong lesion for every
+        # nodule after the first: 579 series hold 2,348 nodules, so 802 cubes came out empty.
+        mask_path = Path(str(row.mask_path))
+        if not mask_path.is_file():
+            failed += 1
+            continue
+        try:
+            mask, affine, mask_spacing = load_mask_npz(mask_path)
+            mask_scan = _mask_scan(mask, affine, mask_spacing, str(series_uid))
+            center = (
+                float(row.center_x_mm),
+                float(row.center_y_mm),
+                float(row.center_z_mm),
+            )
+            image_roi = crop_at(
+                scan, center, config.nodule_size_vox, config.nodule_spacing_xyz
+            )
+            mask_roi = crop_at(
+                mask_scan,
+                center,
+                config.nodule_size_vox,
+                config.nodule_spacing_xyz,
+                is_mask=True,
+            )
+            # A 1 mm grid cannot hold a lesion thinner than 1 mm, and point sampling can
+            # miss such a slice entirely (it is 1 of 2,647 annotations). Writing a cube of
+            # zeros would be worse than skipping: a Dice loss reads it as a perfect negative
+            # and teaches the segmenter to miss that lesion. Skip and count it instead.
+            if not bool(np.asarray(mask_roi.array, dtype=np.int16).any()):
+                logs.append(
+                    f"  {row.nodule_uid}: skipped, the mask does not survive the "
+                    f"{config.nodule_spacing_xyz[0]} mm grid"
+                )
+                unrepresentable += 1
+                continue
+            _write_nodule(
+                nodule_cache_path(row.nodule_uid),
+                image_roi,
+                mask_roi,
+                row,
+                split,
+                compress_level=config.compress_level,
+            )
+        except Exception as exc:  # noqa: BLE001 - one bad nodule must not stop the run
+            logs.append(f"  {row.nodule_uid}: {type(exc).__name__}: {exc}")
+            failed += 1
+            continue
+        written += 1
+    return written, failed, unrepresentable, logs
+
+
+def _nodule_series_worker(task: tuple[str, str | None, list[dict], str]) -> tuple[int, int, int, list[str]]:
+    from lungscope.io.load import load_scan
+
+    series_uid, scan_path, pending_items, split = task
+    if not scan_path:
+        return 0, len(pending_items), 0, []
+    try:
+        scan = load_scan(Path(scan_path))
+    except Exception:  # noqa: BLE001 - a bad series must not stop the run
+        return 0, len(pending_items), 0, []
+    return _crop_nodules_from_scan(scan, series_uid, pending_items, split, get_config())
+
+
+def _series_path_map() -> dict[str, str]:
+    import pandas as pd
+
+    from lungscope.settings import get_settings
+
+    manifest = get_settings().manifests_dir / "scans.parquet"
+    frame = pd.read_parquet(manifest, columns=["series_uid", "path"])
+    return {
+        str(uid): str(path)
+        for uid, path in zip(frame["series_uid"], frame["path"])
+    }
+
+
+def build_cache(split: str, *, workers: int | None = None) -> None:
     """Write a 128 mm 1 mm cube of image and mask per nodule in `split`.
 
     Resumable: an existing file with the promised keys is left alone, so an interrupted run
@@ -246,7 +409,7 @@ def build_cache(split: str) -> None:
         )
 
     from lungscope.data.splits import load_split
-    from lungscope.io.load import load_scan
+    from lungscope.settings import get_settings
 
     config = get_config()
     out_dir = config.cache_dir("nodule")
@@ -258,76 +421,65 @@ def build_cache(split: str) -> None:
     if not len(rows):
         raise RuntimeError(f"the nodule table holds nothing for the {split} patients")
 
+    path_map = _series_path_map()
     by_series = {uid: group for uid, group in rows.groupby("series_uid")}
     written = skipped = failed = unrepresentable = 0
-    for index, (series_uid, group) in enumerate(sorted(by_series.items()), start=1):
+    tasks: list[tuple[str, str | None, list[dict], str]] = []
+
+    for series_uid, group in sorted(by_series.items()):
         pending = [
-            row for row in group.itertuples()
+            _row_to_nodule_item(row)
+            for row in group.itertuples()
             if not _cache_is_complete(nodule_cache_path(row.nodule_uid))
         ]
+        already = len(group) - len(pending)
+        skipped += already
         if not pending:
-            skipped += len(group)
             continue
+        tasks.append((str(series_uid), path_map.get(str(series_uid)), pending, split))
 
-        try:
-            scan = load_scan(Path(str(_series_path(str(series_uid)))))
-        except Exception:  # noqa: BLE001 - a bad series must not stop the run
-            failed += len(pending)
-            continue
-
-        for row in pending:
-            # Each nodule has its *own* mask file. Reading one mask per series and reusing it --
-            # which the first version did via `group.iloc[0]` -- crops the wrong lesion for every
-            # nodule after the first: 579 series hold 2,348 nodules, so 802 cubes came out empty.
-            mask_path = Path(str(row.mask_path))
-            if not mask_path.is_file():
-                failed += 1
-                continue
-            try:
-                mask, affine, mask_spacing = load_mask_npz(mask_path)
-                mask_scan = _mask_scan(mask, affine, mask_spacing, str(series_uid))
-                center = (
-                    float(row.center_x_mm),
-                    float(row.center_y_mm),
-                    float(row.center_z_mm),
-                )
-                image_roi = crop_at(
-                    scan, center, config.nodule_size_vox, config.nodule_spacing_xyz
-                )
-                mask_roi = crop_at(
-                    mask_scan,
-                    center,
-                    config.nodule_size_vox,
-                    config.nodule_spacing_xyz,
-                    is_mask=True,
-                )
-                # A 1 mm grid cannot hold a lesion thinner than 1 mm, and point sampling can
-                # miss such a slice entirely (it is 1 of 2,647 annotations). Writing a cube of
-                # zeros would be worse than skipping: a Dice loss reads it as a perfect negative
-                # and teaches the segmenter to miss that lesion. Skip and count it instead.
-                if not bool(np.asarray(mask_roi.array, dtype=np.int16).any()):
+    n_workers = _resolve_workers(workers, len(tasks))
+    if n_workers > 1:
+        print(
+            f"  building {len(tasks)} nodule series across {n_workers} CPU workers...",
+            flush=True,
+        )
+        ctx = mp.get_context("spawn")
+        data_dir = str(get_settings().data_dir)
+        with ProcessPoolExecutor(
+            max_workers=n_workers,
+            mp_context=ctx,
+            initializer=_init_cache_worker,
+            initargs=(data_dir,),
+        ) as pool:
+            futures = [pool.submit(_nodule_series_worker, task) for task in tasks]
+            for done_series, fut in enumerate(as_completed(futures), start=1):
+                w, f, u, logs = fut.result()
+                for line in logs:
+                    print(line, flush=True)
+                written += w
+                failed += f
+                unrepresentable += u
+                if done_series % 25 == 0:
                     print(
-                        f"  {row.nodule_uid}: skipped, the mask does not survive the "
-                        f"{config.nodule_spacing_xyz[0]} mm grid",
+                        f"  {done_series}/{len(tasks)} pending series, "
+                        f"{written} written, {skipped} skipped",
                         flush=True,
                     )
-                    unrepresentable += 1
-                    continue
-                _write_nodule(
-                    nodule_cache_path(row.nodule_uid),
-                    image_roi,
-                    mask_roi,
-                    row,
-                    split,
-                    compress_level=config.compress_level,
+    else:
+        for index, task in enumerate(tasks, start=1):
+            w, f, u, logs = _nodule_series_worker(task)
+            for line in logs:
+                print(line, flush=True)
+            written += w
+            failed += f
+            unrepresentable += u
+            if index % 25 == 0:
+                print(
+                    f"  {index}/{len(tasks)} pending series, "
+                    f"{written} written, {skipped} skipped",
+                    flush=True,
                 )
-            except Exception as exc:  # noqa: BLE001 - one bad nodule must not stop the run
-                print(f"  {row.nodule_uid}: {type(exc).__name__}: {exc}", flush=True)
-                failed += 1
-                continue
-            written += 1
-        if index % 25 == 0:
-            print(f"  {index}/{len(by_series)} series, {written} written, {skipped} skipped")
 
     print(
         f"nodule cache ({split}): {written} written, {skipped} already present, "
@@ -369,38 +521,45 @@ def _cache_is_complete(path: Path) -> bool:
 
 def _write_nodule(path, image_roi, mask_roi, row, split: str, *, compress_level: int) -> None:
     """One `.npz`: the image cube, the mask cube, and both geometries."""
-    np.savez_compressed(
-        path,
-        image=np.asarray(image_roi.array, dtype=np.int16),
-        mask=np.asarray(mask_roi.array, dtype=np.uint8),
-        spacing_xyz=np.asarray(image_roi.spacing_xyz, dtype=np.float64),
-        origin_xyz=np.asarray(image_roi.origin_xyz, dtype=np.float64),
-        direction=np.asarray(image_roi.direction, dtype=np.float64),
-        mask_spacing_xyz=np.asarray(mask_roi.spacing_xyz, dtype=np.float64),
-        mask_origin_xyz=np.asarray(mask_roi.origin_xyz, dtype=np.float64),
-        center_xyz_mm=np.asarray(
-            [float(row.center_x_mm), float(row.center_y_mm), float(row.center_z_mm)],
-            dtype=np.float64,
-        ),
-        nodule_uid=np.asarray(str(row.nodule_uid)),
-        series_uid=np.asarray(str(row.series_uid)),
-        patient_id=np.asarray(str(row.patient_id)),
-        split=np.asarray(split),
-        solidity=np.asarray(str(row.solidity)),
-        calcification=np.asarray(str(row.calcification)),
-        diameter_mm=np.asarray(float(row.diameter_mm)),
-        # The source grid's volume, kept for provenance. It is not what the crop holds: 0.7 mm
-        # source voxels resampled to 1 mm cannot preserve a voxel *count*, only the volume, and
-        # a lesion thinner than one output voxel cannot preserve either. The cached volume is
-        # `mask.sum() * prod(spacing_xyz)`, which is what the gate compares.
-        source_volume_mm3=np.asarray(float(row.volume_mm3)),
-        volume_mm3=np.asarray(
-            float(np.asarray(mask_roi.array, dtype=np.uint8).astype(bool).sum())
-            * float(np.prod(np.asarray(mask_roi.spacing_xyz, dtype=np.float64)))
-        ),
-        n_voxels=np.asarray(int(np.asarray(mask_roi.array, dtype=np.uint8).astype(bool).sum())),
-        compress_level=np.asarray(int(compress_level)),
-    )
+    target = Path(path)
+    tmp = target.with_name(f".{target.stem}.{os.getpid()}.tmp.npz")
+    try:
+        np.savez_compressed(
+            tmp,
+            image=np.asarray(image_roi.array, dtype=np.int16),
+            mask=np.asarray(mask_roi.array, dtype=np.uint8),
+            spacing_xyz=np.asarray(image_roi.spacing_xyz, dtype=np.float64),
+            origin_xyz=np.asarray(image_roi.origin_xyz, dtype=np.float64),
+            direction=np.asarray(image_roi.direction, dtype=np.float64),
+            mask_spacing_xyz=np.asarray(mask_roi.spacing_xyz, dtype=np.float64),
+            mask_origin_xyz=np.asarray(mask_roi.origin_xyz, dtype=np.float64),
+            center_xyz_mm=np.asarray(
+                [float(row.center_x_mm), float(row.center_y_mm), float(row.center_z_mm)],
+                dtype=np.float64,
+            ),
+            nodule_uid=np.asarray(str(row.nodule_uid)),
+            series_uid=np.asarray(str(row.series_uid)),
+            patient_id=np.asarray(str(row.patient_id)),
+            split=np.asarray(split),
+            solidity=np.asarray(str(row.solidity)),
+            calcification=np.asarray(str(row.calcification)),
+            diameter_mm=np.asarray(float(row.diameter_mm)),
+            # The source grid's volume, kept for provenance. It is not what the crop holds: 0.7 mm
+            # source voxels resampled to 1 mm cannot preserve a voxel *count*, only the volume, and
+            # a lesion thinner than one output voxel cannot preserve either. The cached volume is
+            # `mask.sum() * prod(spacing_xyz)`, which is what the gate compares.
+            source_volume_mm3=np.asarray(float(row.volume_mm3)),
+            volume_mm3=np.asarray(
+                float(np.asarray(mask_roi.array, dtype=np.uint8).astype(bool).sum())
+                * float(np.prod(np.asarray(mask_roi.spacing_xyz, dtype=np.float64)))
+            ),
+            n_voxels=np.asarray(int(np.asarray(mask_roi.array, dtype=np.uint8).astype(bool).sum())),
+            compress_level=np.asarray(int(compress_level)),
+        )
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def load_nodule_cache(nodule_uid: str) -> dict:
@@ -528,7 +687,147 @@ def boxes_for_series(table, series_uid: str, affine_of_stored_array) -> list[dic
     return boxes
 
 
-def build_detector_cache(split: str) -> None:
+def _write_detector_from_scan(
+    scan: Scan,
+    series_uid: str,
+    patient_id: str,
+    split: str,
+    nodule_records: list[dict],
+    out_dir: Path,
+    config,
+) -> None:
+    import pandas as pd
+
+    nii = out_dir / f"{series_uid}.nii.gz"
+    boxes_path = out_dir / f"{series_uid}.boxes.json"
+    array, affine = _ras_geometry(scan, config.bundle_spacing_xyz)
+    # The write reorients the voxels into RAS array order, so the affine it returns is
+    # the one describing the file on disk. Boxes must be computed against *that*; using
+    # the pre-reorientation affine would transpose every box.
+    stored_affine = _write_nifti(nii, array, affine)
+    if nodule_records:
+        sub_table = pd.DataFrame(nodule_records)
+    else:
+        sub_table = pd.DataFrame(columns=["series_uid"])
+    boxes = boxes_for_series(sub_table, str(series_uid), stored_affine)
+    payload_text = json.dumps(
+        {
+            "series_uid": str(series_uid),
+            "patient_id": str(patient_id),
+            "split": split,
+            "spacing_xyz": list(config.bundle_spacing_xyz),
+            "axcodes": config.bundle_axcodes,
+            "box_mode": config.box_mode,
+            "window": list(config.bundle_window),
+            # Shape *as stored*, in (x, y, z) order, so a reader can bound-check
+            # boxes without opening the volume.
+            "shape_xyz": [
+                int(v) for v in np.asarray(array.shape, dtype=int)[::-1]
+            ],
+            "boxes": boxes,
+        },
+        indent=2,
+    )
+    tmp_boxes = boxes_path.with_name(f".{series_uid}.{os.getpid()}.tmp.boxes.json")
+    try:
+        tmp_boxes.write_text(payload_text, encoding="utf-8")
+        os.replace(tmp_boxes, boxes_path)
+    except BaseException:
+        tmp_boxes.unlink(missing_ok=True)
+        raise
+
+
+def _detector_series_worker(
+    task: tuple[str, str, str, str, list[dict]],
+) -> tuple[bool, str | None]:
+    from lungscope.io.load import load_scan
+
+    series_uid, scan_path, patient_id, split, nodule_records = task
+    config = get_config()
+    out_dir = config.cache_dir("detector")
+    try:
+        scan = load_scan(Path(scan_path))
+        _write_detector_from_scan(
+            scan, series_uid, patient_id, split, nodule_records, out_dir, config
+        )
+        return True, None
+    except Exception as exc:  # noqa: BLE001 - one bad scan must not stop the run
+        return False, f"  {series_uid}: {type(exc).__name__}: {exc}"
+
+
+def _combined_series_worker(
+    task: tuple[str, str | None, str, str, list[dict], bool, list[dict]],
+) -> tuple[int, int, int, int, int, list[str]]:
+    """Single DICOM read per series when building both nodule and detector caches."""
+    from lungscope.io.load import load_scan
+
+    (
+        series_uid,
+        scan_path,
+        patient_id,
+        split,
+        pending_nodules,
+        need_detector,
+        detector_nodule_records,
+    ) = task
+    if not scan_path:
+        return 0, len(pending_nodules), 0, 0, (1 if need_detector else 0), []
+
+    config = get_config()
+    logs: list[str] = []
+    try:
+        scan = load_scan(Path(scan_path))
+    except Exception as exc:  # noqa: BLE001 - bad series fails cleanly for both caches
+        if need_detector:
+            logs.append(f"  {series_uid}: {type(exc).__name__}: {exc}")
+        return 0, len(pending_nodules), 0, 0, (1 if need_detector else 0), logs
+
+    nod_written = nod_failed = nod_unrep = 0
+    if pending_nodules:
+        nod_written, nod_failed, nod_unrep, crop_logs = _crop_nodules_from_scan(
+            scan, series_uid, pending_nodules, split, config
+        )
+        logs.extend(crop_logs)
+
+    det_written = det_failed = 0
+    if need_detector:
+        try:
+            _write_detector_from_scan(
+                scan,
+                series_uid,
+                patient_id,
+                split,
+                detector_nodule_records,
+                config.cache_dir("detector"),
+                config,
+            )
+            det_written = 1
+        except Exception as exc:  # noqa: BLE001 - one bad scan must not stop the run
+            logs.append(f"  {series_uid}: {type(exc).__name__}: {exc}")
+            det_failed = 1
+
+    return nod_written, nod_failed, nod_unrep, det_written, det_failed, logs
+
+
+def _detector_box_records_by_series(table) -> dict[str, list[dict]]:
+    grouped: dict[str, list[dict]] = {}
+    for row in table.itertuples():
+        uid = str(row.series_uid)
+        grouped.setdefault(uid, []).append(
+            {
+                "series_uid": uid,
+                "nodule_uid": str(row.nodule_uid),
+                "mask_path": str(row.mask_path),
+                "diameter_mm": float(row.diameter_mm),
+                "n_readers": int(row.n_readers),
+                "solidity": str(row.solidity),
+                "calcification": str(row.calcification),
+            }
+        )
+    return grouped
+
+
+def build_detector_cache(split: str, *, workers: int | None = None) -> None:
     """One `.nii.gz` per scan in `split`, plus a JSON of world-coordinate boxes.
 
     Train and val only, per `STEPS.md`. Resumable: a pair that already exists is skipped.
@@ -539,7 +838,6 @@ def build_detector_cache(split: str) -> None:
         )
 
     from lungscope.data.splits import load_split
-    from lungscope.io.load import load_scan
 
     import pandas as pd
 
@@ -553,53 +851,213 @@ def build_detector_cache(split: str) -> None:
     manifest = pd.read_parquet(get_settings().manifests_dir / "scans.parquet")
     scans = manifest[manifest["patient_id"].astype(str).isin(patients)]
     table = load_nodules()
+    nodules_by_series = _detector_box_records_by_series(table)
 
     written = skipped = failed = 0
+    tasks: list[tuple[str, str, str, str, list[dict]]] = []
     for series_uid, group in sorted(scans.groupby("series_uid")):
-        nii = out_dir / f"{series_uid}.nii.gz"
-        boxes_path = out_dir / f"{series_uid}.boxes.json"
+        uid = str(series_uid)
+        nii = out_dir / f"{uid}.nii.gz"
+        boxes_path = out_dir / f"{uid}.boxes.json"
         if nii.is_file() and boxes_path.is_file():
             skipped += 1
             continue
-        try:
-            scan = load_scan(Path(str(group.iloc[0]["path"])))
-            array, affine = _ras_geometry(scan, config.bundle_spacing_xyz)
-            # The write reorients the voxels into RAS array order, so the affine it returns is
-            # the one describing the file on disk. Boxes must be computed against *that*; using
-            # the pre-reorientation affine would transpose every box.
-            stored_affine = _write_nifti(nii, array, affine)
-            boxes = boxes_for_series(table, str(series_uid), stored_affine)
-            boxes_path.write_text(
-                json.dumps(
-                    {
-                        "series_uid": str(series_uid),
-                        "patient_id": str(group.iloc[0]["patient_id"]),
-                        "split": split,
-                        "spacing_xyz": list(config.bundle_spacing_xyz),
-                        "axcodes": config.bundle_axcodes,
-                        "box_mode": config.box_mode,
-                        "window": list(config.bundle_window),
-                        # Shape *as stored*, in (x, y, z) order, so a reader can bound-check
-                        # boxes without opening the volume.
-                        "shape_xyz": [
-                            int(v) for v in np.asarray(array.shape, dtype=int)[::-1]
-                        ],
-                        "boxes": boxes,
-                    },
-                    indent=2,
-                ),
-                encoding="utf-8",
+        tasks.append(
+            (
+                uid,
+                str(group.iloc[0]["path"]),
+                str(group.iloc[0]["patient_id"]),
+                split,
+                nodules_by_series.get(uid, []),
             )
-            written += 1
-        except Exception as exc:  # noqa: BLE001 - one bad scan must not stop the run
-            print(f"  {series_uid}: {type(exc).__name__}: {exc}", flush=True)
-            failed += 1
-        if written % 25 == 0 and written:
-            print(f"  {written} written, {skipped} skipped, {failed} failed", flush=True)
+        )
+
+    n_workers = _resolve_workers(workers, len(tasks))
+    if n_workers > 1:
+        print(
+            f"  building {len(tasks)} detector volumes across {n_workers} CPU workers...",
+            flush=True,
+        )
+        ctx = mp.get_context("spawn")
+        data_dir = str(get_settings().data_dir)
+        with ProcessPoolExecutor(
+            max_workers=n_workers,
+            mp_context=ctx,
+            initializer=_init_cache_worker,
+            initargs=(data_dir,),
+        ) as pool:
+            futures = [pool.submit(_detector_series_worker, task) for task in tasks]
+            for fut in as_completed(futures):
+                ok, err = fut.result()
+                if ok:
+                    written += 1
+                    if written % 25 == 0:
+                        print(
+                            f"  {written} written, {skipped} skipped, {failed} failed",
+                            flush=True,
+                        )
+                else:
+                    if err:
+                        print(err, flush=True)
+                    failed += 1
+    else:
+        for task in tasks:
+            ok, err = _detector_series_worker(task)
+            if ok:
+                written += 1
+                if written % 25 == 0:
+                    print(
+                        f"  {written} written, {skipped} skipped, {failed} failed",
+                        flush=True,
+                    )
+            else:
+                if err:
+                    print(err, flush=True)
+                failed += 1
 
     print(
         f"detector cache ({split}): {written} written, {skipped} already present, "
         f"{failed} failed -> {out_dir}"
+    )
+
+
+def build_both_caches(split: str, *, workers: int | None = None) -> None:
+    """Build both nodule and detector caches for `split`, loading each DICOM series once."""
+    if split == "test":
+        raise PermissionError(
+            "the test split is not cached; step 06 caches train and val only"
+        )
+
+    import pandas as pd
+
+    from lungscope.data.splits import load_split
+    from lungscope.settings import get_settings
+
+    config = get_config()
+    nod_dir = config.cache_dir("nodule")
+    det_dir = config.cache_dir("detector")
+    nod_dir.mkdir(parents=True, exist_ok=True)
+    det_dir.mkdir(parents=True, exist_ok=True)
+
+    patients = set(load_split(split)["patient_id"].astype(str))
+    table = load_nodules()
+    nod_rows = table[table["patient_id"].astype(str).isin(patients)]
+    if not len(nod_rows):
+        raise RuntimeError(f"the nodule table holds nothing for the {split} patients")
+
+    manifest = pd.read_parquet(get_settings().manifests_dir / "scans.parquet")
+    path_map = {
+        str(uid): str(path)
+        for uid, path in zip(manifest["series_uid"], manifest["path"])
+    }
+    scans = manifest[manifest["patient_id"].astype(str).isin(patients)]
+    nodules_by_series = _detector_box_records_by_series(table)
+
+    pending_nod_by_series: dict[str, list[dict]] = {}
+    nod_skipped = 0
+    for series_uid, group in sorted(nod_rows.groupby("series_uid")):
+        uid = str(series_uid)
+        pending = [
+            _row_to_nodule_item(row)
+            for row in group.itertuples()
+            if not _cache_is_complete(nodule_cache_path(row.nodule_uid))
+        ]
+        nod_skipped += len(group) - len(pending)
+        if pending:
+            pending_nod_by_series[uid] = pending
+
+    det_meta_by_series: dict[str, tuple[str, str]] = {}
+    det_skipped = 0
+    for series_uid, group in sorted(scans.groupby("series_uid")):
+        uid = str(series_uid)
+        nii = det_dir / f"{uid}.nii.gz"
+        boxes_path = det_dir / f"{uid}.boxes.json"
+        if nii.is_file() and boxes_path.is_file():
+            det_skipped += 1
+            continue
+        det_meta_by_series[uid] = (
+            str(group.iloc[0]["path"]),
+            str(group.iloc[0]["patient_id"]),
+        )
+
+    all_uids = sorted(set(pending_nod_by_series) | set(det_meta_by_series))
+    tasks: list[tuple[str, str | None, str, str, list[dict], bool, list[dict]]] = []
+    for uid in all_uids:
+        need_det = uid in det_meta_by_series
+        scan_path = det_meta_by_series[uid][0] if need_det else path_map.get(uid)
+        patient_id = det_meta_by_series[uid][1] if need_det else ""
+        tasks.append(
+            (
+                uid,
+                scan_path,
+                patient_id,
+                split,
+                pending_nod_by_series.get(uid, []),
+                need_det,
+                nodules_by_series.get(uid, []) if need_det else [],
+            )
+        )
+
+    nod_written = nod_failed = nod_unrep = 0
+    det_written = det_failed = 0
+    n_workers = _resolve_workers(workers, len(tasks))
+    if n_workers > 1:
+        print(
+            f"  building {len(tasks)} combined series (single-read nodule + detector) "
+            f"across {n_workers} CPU workers...",
+            flush=True,
+        )
+        ctx = mp.get_context("spawn")
+        data_dir = str(get_settings().data_dir)
+        with ProcessPoolExecutor(
+            max_workers=n_workers,
+            mp_context=ctx,
+            initializer=_init_cache_worker,
+            initargs=(data_dir,),
+        ) as pool:
+            futures = [pool.submit(_combined_series_worker, task) for task in tasks]
+            for idx, fut in enumerate(as_completed(futures), start=1):
+                nw, nf, nu, dw, df, logs = fut.result()
+                for line in logs:
+                    print(line, flush=True)
+                nod_written += nw
+                nod_failed += nf
+                nod_unrep += nu
+                det_written += dw
+                det_failed += df
+                if idx % 25 == 0:
+                    print(
+                        f"  {idx}/{len(tasks)} series | nodule {nod_written} written "
+                        f"({nod_skipped} cached) | detector {det_written} written "
+                        f"({det_skipped} cached, {det_failed} failed)",
+                        flush=True,
+                    )
+    else:
+        for idx, task in enumerate(tasks, start=1):
+            nw, nf, nu, dw, df, logs = _combined_series_worker(task)
+            for line in logs:
+                print(line, flush=True)
+            nod_written += nw
+            nod_failed += nf
+            nod_unrep += nu
+            det_written += dw
+            det_failed += df
+            if idx % 25 == 0:
+                print(
+                    f"  {idx}/{len(tasks)} series | nodule {nod_written} written "
+                    f"({nod_skipped} cached) | detector {det_written} written "
+                    f"({det_skipped} cached, {det_failed} failed)",
+                    flush=True,
+                )
+
+    print(
+        f"nodule cache ({split}): {nod_written} written, {nod_skipped} already present, "
+        f"{nod_unrep} not representable on the {config.nodule_spacing_xyz[0]} mm grid, "
+        f"{nod_failed} skipped for a missing scan or mask -> {nod_dir}"
+    )
+    print(
+        f"detector cache ({split}): {det_written} written, {det_skipped} already present, "
+        f"{det_failed} failed -> {det_dir}"
     )
 
 
@@ -620,8 +1078,16 @@ def _write_nifti(
     """
     import nibabel as nib
 
+    target = Path(path)
+    stem = target.name[:-7] if target.name.endswith(".nii.gz") else target.stem
+    tmp = target.with_name(f".{stem}.{os.getpid()}.tmp.nii.gz")
     image = nib.Nifti1Image(np.asarray(array_zyx, dtype=np.int16), affine_zyx_to_ras_xyz)
     image.set_data_dtype(np.int16)
     canonical = nib.as_closest_canonical(image)
-    nib.save(canonical, str(path))
+    try:
+        nib.save(canonical, str(tmp))
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return np.asarray(canonical.affine, dtype=np.float64)
