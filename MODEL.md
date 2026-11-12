@@ -4,10 +4,10 @@ Live session memory. Read this before touching code. Keep under 300 lines; appen
 
 ## Status
 
-- Current step: **06 passed**
-- State: **both caches are on Drive. The volume recheck is green. No Colab assignment is running.**
-- Last passed gate: step 06 (`step-06-pass`)
-- Last commit: `step 06: pass the gate with the measured 41-voxel volume bound`
+- Current step: **07 passed**
+- State: **Step 07 local gate is green on the phantom. Step 06 caches stay on Drive. No Colab assignment is running.**
+- Last passed gate: step 07 (`step-07-pass`)
+- Last commit: `step 07: measure nodule diameter, volume, and LPS centroid`
 - Blocker: none.
 
 ## Resume here (Execution Plan — Stages A to E)
@@ -81,8 +81,16 @@ Iteration 1 measured the build, then the upload path was fixed. Iteration 2 fini
 
 ## Open Step 06–08 verification items
 
-- **Step 06:** passed. Archive gate **2 failed, 32 passed in 1331.04s**; only `test_cached_nodules_have_the_promised_shape_and_volume` and `test_cached_nodule_masks_keep_their_volume`. Those two now pass (`2 passed in 18.76s`, `RECHECK_RC 0`) at `0.10 * reference + 41.0 * voxel_volume`. Tagged `step-06-pass`.
-- **Steps 07 & 08:** Implemented (`src/lungscope/measure/`, `configs/augment.yaml`, `src/lungscope/augment/`), ROI affine `FLIP_ZYX_TO_XYZ` bug fixed in `ee9bca0`. Remote halves await Stage D on Colab CPU.
+- **Step 06:** passed. Archive gate **2 failed, 32 passed in 1331.04s**; volume recheck **2 passed in 18.76s**, `RECHECK_RC 0`. Tagged `step-06-pass`.
+- **Step 07:** passed locally on the phantom. No remote suite. `python -m pytest tests/step07/local -q`:
+
+```
+........................                                                 [100%]
+24 passed in 1.32s
+```
+
+Tagged `step-07-pass`.
+- **Step 08:** code is in `src/lungscope/augment/` and `configs/augment.yaml`. The Colab CPU run has not been recorded yet.
 - **Splits (`splits/{train,val,test}.csv`):** Frozen at `706 / 152 / 152` patients. Test split stays closed until Step 13.
 
 ## Active jobs
@@ -110,4 +118,4 @@ Full Step 00–05 function map is preserved in `docs/HISTORY.md`. Additions / ac
 
 ## Next command
 
-Step 07. The Step 06 caches stay on Drive. Do not restore or rebuild them until a later gate needs the nodule files.
+Step 08 on one Colab CPU-HighMem session. Restore only the nodule cache. Do not restore or rebuild the detector cache.
