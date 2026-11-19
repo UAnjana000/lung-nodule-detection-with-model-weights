@@ -184,9 +184,14 @@ def _index(recipe: str):
 
 def test_every_indexed_patient_is_a_training_patient() -> None:
     """Gate 5 at scale: the full set, not 20 rows of it."""
-    from lungscope.augment import get_augment_config
+    from lungscope.augment import get_augment_config, reload_augment_config
     from lungscope.data.splits import load_split
+    from lungscope.settings import reload_settings
 
+    # The local gate points the cached settings at a temporary directory. Read the
+    # real data directory for the full index.
+    reload_settings()
+    reload_augment_config()
     config = get_augment_config()
     training = set(load_split("train")["patient_id"].astype(str))
     validation = set(load_split("val")["patient_id"].astype(str))

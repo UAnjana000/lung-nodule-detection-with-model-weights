@@ -64,7 +64,10 @@ def _dir_stats(directory: Path) -> tuple[int, int]:
 def step1_unpack_and_rewrite_manifests(data_dir: Path, repo_root: Path) -> None:
     print("== [Stage C 1/6] Unpacking rescued JarvisLabs manifests & 2,647 consensus masks ==", flush=True)
     tmp_tar = Path("/tmp/jl_derived_rescue.tar")
-    _rclone("copy", "gdrive:lungscope/rescue/jl_derived_rescue.tar", "/tmp/", "--drive-chunk-size", "64M")
+    if tmp_tar.is_file() and _sha256(tmp_tar) == EXPECTED_RESCUE_SHA:
+        print("  rescue tar already in /tmp with the expected sha256; skipping Drive copy", flush=True)
+    else:
+        _rclone("copy", "gdrive:lungscope/rescue/jl_derived_rescue.tar", "/tmp/", "--drive-chunk-size", "64M")
     got_sha = _sha256(tmp_tar)
     if got_sha != EXPECTED_RESCUE_SHA:
         raise RuntimeError(f"rescue tar sha256 mismatch: got {got_sha}, expected {EXPECTED_RESCUE_SHA}")

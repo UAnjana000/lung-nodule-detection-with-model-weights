@@ -30,7 +30,10 @@ would produce a set the models cannot be trained on with the same pipeline.
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import json
+import multiprocessing as mp
+import os
 import shutil
 from pathlib import Path
 
@@ -449,6 +452,102 @@ def training_nodules(config: AugmentConfig | None = None):
     return table
 
 
+def _init_augment_worker(data_dir: str | None) -> None:
+    for var in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS",
+    ):
+        os.environ.setdefault(var, "1")
+    if data_dir:
+        os.environ["LUNGSCOPE_DATA_DIR"] = data_dir
+        from lungscope.settings import reload_settings
+
+        reload_settings()
+
+
+def _resolve_augment_workers(
+    requested: int | None, n_nodules: int, *, has_custom_config: bool
+) -> int:
+    if has_custom_config or n_nodules < 25:
+        return 1
+    if requested is None:
+        env_val = os.environ.get("LUNGSCOPE_WORKERS", "").strip()
+        if env_val.isdigit() and int(env_val) > 0:
+            requested = int(env_val)
+    if requested is not None:
+        return max(1, min(int(requested), n_nodules))
+    cpus = max(1, min(os.cpu_count() or 1, 12))
+    return max(1, min(cpus, n_nodules))
+
+
+def _augment_nodule_batch_worker(
+    task: tuple[str, str, str, str, int, int, bool],
+) -> tuple[list[dict], int, int, int, list[str]]:
+    nodule_uid, patient_id, series_uid, recipe, count, seed, overwrite = task
+    cfg = get_augment_config()
+    try:
+        payload = _cache_payload(nodule_uid)
+    except FileNotFoundError:
+        return [], 0, 0, count, []
+
+    rows: list[dict] = []
+    written = skipped = failed = 0
+    logs: list[str] = []
+    for k_index in range(count):
+        directory = sample_dir(nodule_uid, recipe, k_index, config=cfg)
+        existed = (directory / cfg.output("meta_name")).is_file()
+        try:
+            directory = augment_nodule(
+                nodule_uid,
+                recipe,
+                k_index,
+                seed,
+                payload=payload,
+                overwrite=overwrite,
+                config=cfg,
+            )
+        except Exception as exc:  # noqa: BLE001 - one bad sample must not stop the set
+            failed += 1
+            logs.append(f"  skip {nodule_uid}_{k_index}: {type(exc).__name__}: {exc}")
+            continue
+
+        if existed and not overwrite:
+            skipped += 1
+        else:
+            written += 1
+
+        meta_path = directory / cfg.output("meta_name")
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+        measurements = meta.get("measurements", {})
+        labels = meta.get("labels", {})
+        rows.append(
+            {
+                "sample_uid": sample_uid(nodule_uid, k_index),
+                "nodule_uid": nodule_uid,
+                "patient_id": patient_id,
+                "series_uid": series_uid,
+                "split": "train",
+                "recipe": str(recipe),
+                "k": int(k_index),
+                "seed": seed,
+                "sample_dir": str(directory),
+                "image_path": str(directory / cfg.output("image_name")),
+                "xml_path": str(directory / cfg.output("xml_name")),
+                "meta_path": str(meta_path),
+                "source_diameter_mm": measurements.get("source_diameter_mm"),
+                "augmented_diameter_mm": measurements.get("augmented_diameter_mm"),
+                "source_mean_hu": measurements.get("source_mean_hu"),
+                "augmented_mean_hu": measurements.get("augmented_mean_hu"),
+                "solidity": labels.get("solidity"),
+                "calcification": labels.get("calcification"),
+                "n_readers": labels.get("n_readers"),
+            }
+        )
+    return rows, written, skipped, failed, logs
+
+
 def generate_augmented_set(
     recipe: str,
     k: int | None = None,
@@ -457,6 +556,7 @@ def generate_augmented_set(
     overwrite: bool = False,
     config: AugmentConfig | None = None,
     verbose: bool = True,
+    workers: int | None = None,
 ):
     """Write ``k`` augmented samples per training nodule and the recipe's ``index.parquet``.
 
@@ -470,6 +570,7 @@ def generate_augmented_set(
     """
     import pandas as pd  # noqa: PLC0415
 
+    has_custom_config = config is not None
     config = config or get_augment_config()
     if recipe not in config.raw["recipes"]:
         raise ValueError(f"unknown recipe {recipe!r}")
@@ -488,70 +589,124 @@ def generate_augmented_set(
 
     rows = []
     written = skipped = failed = 0
-    for index, row in enumerate(table.itertuples(), start=1):
-        nodule_uid = str(row.nodule_uid)
-        try:
-            payload = _cache_payload(nodule_uid)
-        except FileNotFoundError:
-            # No step 06 cache for this nodule: it cannot be augmented without re-reading the
-            # DICOM series, and inventing a crop here would disagree with training.
-            failed += count
-            continue
+    n_workers = _resolve_augment_workers(
+        workers, len(table), has_custom_config=has_custom_config
+    )
 
-        for k_index in range(count):
-            directory = sample_dir(nodule_uid, recipe, k_index, config=config)
-            existed = (directory / config.output("meta_name")).is_file()
-            try:
-                directory = augment_nodule(
-                    nodule_uid,
-                    recipe,
-                    k_index,
-                    seed,
-                    payload=payload,
-                    overwrite=overwrite,
-                    config=config,
-                )
-            except Exception as exc:  # noqa: BLE001 - one bad sample must not stop the set
-                failed += 1
+    if n_workers > 1:
+        from lungscope.settings import get_settings  # noqa: PLC0415
+
+        if verbose:
+            print(
+                f"  generating {len(table)} nodules x k={count} ({recipe}) "
+                f"across {n_workers} CPU workers...",
+                flush=True,
+            )
+        tasks = [
+            (
+                str(row.nodule_uid),
+                str(row.patient_id),
+                str(row.series_uid),
+                str(recipe),
+                count,
+                seed,
+                overwrite,
+            )
+            for row in table.itertuples()
+        ]
+        ctx = mp.get_context("spawn")
+        data_dir = str(get_settings().data_dir)
+        with ProcessPoolExecutor(
+            max_workers=n_workers,
+            mp_context=ctx,
+            initializer=_init_augment_worker,
+            initargs=(data_dir,),
+        ) as pool:
+            futures = [pool.submit(_augment_nodule_batch_worker, t) for t in tasks]
+            for done_count, fut in enumerate(as_completed(futures), start=1):
+                batch_rows, w, s, f, logs = fut.result()
                 if verbose:
-                    print(f"  skip {nodule_uid}_{k_index}: {type(exc).__name__}: {exc}")
+                    for line in logs:
+                        print(line, flush=True)
+                rows.extend(batch_rows)
+                written += w
+                skipped += s
+                failed += f
+                if verbose and done_count % 50 == 0:
+                    print(
+                        f"  {done_count}/{len(table)} nodules, "
+                        f"{written} written, {skipped} present",
+                        flush=True,
+                    )
+    else:
+        for index, row in enumerate(table.itertuples(), start=1):
+            nodule_uid = str(row.nodule_uid)
+            try:
+                payload = _cache_payload(nodule_uid)
+            except FileNotFoundError:
+                # No step 06 cache for this nodule: it cannot be augmented without re-reading the
+                # DICOM series, and inventing a crop here would disagree with training.
+                failed += count
                 continue
 
-            if existed and not overwrite:
-                skipped += 1
-            else:
-                written += 1
+            for k_index in range(count):
+                directory = sample_dir(nodule_uid, recipe, k_index, config=config)
+                existed = (directory / config.output("meta_name")).is_file()
+                try:
+                    directory = augment_nodule(
+                        nodule_uid,
+                        recipe,
+                        k_index,
+                        seed,
+                        payload=payload,
+                        overwrite=overwrite,
+                        config=config,
+                    )
+                except Exception as exc:  # noqa: BLE001 - one bad sample must not stop the set
+                    failed += 1
+                    if verbose:
+                        print(f"  skip {nodule_uid}_{k_index}: {type(exc).__name__}: {exc}")
+                    continue
 
-            meta_path = directory / config.output("meta_name")
-            meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
-            measurements = meta.get("measurements", {})
-            labels = meta.get("labels", {})
-            rows.append(
-                {
-                    "sample_uid": sample_uid(nodule_uid, k_index),
-                    "nodule_uid": nodule_uid,
-                    "patient_id": str(row.patient_id),
-                    "series_uid": str(row.series_uid),
-                    "split": "train",
-                    "recipe": str(recipe),
-                    "k": int(k_index),
-                    "seed": seed,
-                    "sample_dir": str(directory),
-                    "image_path": str(directory / config.output("image_name")),
-                    "xml_path": str(directory / config.output("xml_name")),
-                    "meta_path": str(meta_path),
-                    "source_diameter_mm": measurements.get("source_diameter_mm"),
-                    "augmented_diameter_mm": measurements.get("augmented_diameter_mm"),
-                    "source_mean_hu": measurements.get("source_mean_hu"),
-                    "augmented_mean_hu": measurements.get("augmented_mean_hu"),
-                    "solidity": labels.get("solidity"),
-                    "calcification": labels.get("calcification"),
-                    "n_readers": labels.get("n_readers"),
-                }
-            )
+                if existed and not overwrite:
+                    skipped += 1
+                else:
+                    written += 1
 
-        if verbose and index % 50 == 0:
-            print(f"  {index}/{len(table)} nodules, {written} written, {skipped} present")
+                meta_path = directory / config.output("meta_name")
+                meta = (
+                    json.loads(meta_path.read_text(encoding="utf-8"))
+                    if meta_path.is_file()
+                    else {}
+                )
+                measurements = meta.get("measurements", {})
+                labels = meta.get("labels", {})
+                rows.append(
+                    {
+                        "sample_uid": sample_uid(nodule_uid, k_index),
+                        "nodule_uid": nodule_uid,
+                        "patient_id": str(row.patient_id),
+                        "series_uid": str(row.series_uid),
+                        "split": "train",
+                        "recipe": str(recipe),
+                        "k": int(k_index),
+                        "seed": seed,
+                        "sample_dir": str(directory),
+                        "image_path": str(directory / config.output("image_name")),
+                        "xml_path": str(directory / config.output("xml_name")),
+                        "meta_path": str(meta_path),
+                        "source_diameter_mm": measurements.get("source_diameter_mm"),
+                        "augmented_diameter_mm": measurements.get("augmented_diameter_mm"),
+                        "source_mean_hu": measurements.get("source_mean_hu"),
+                        "augmented_mean_hu": measurements.get("augmented_mean_hu"),
+                        "solidity": labels.get("solidity"),
+                        "calcification": labels.get("calcification"),
+                        "n_readers": labels.get("n_readers"),
+                    }
+                )
+
+            if verbose and index % 50 == 0:
+                print(f"  {index}/{len(table)} nodules, {written} written, {skipped} present")
 
     frame = pd.DataFrame(rows, columns=INDEX_COLUMNS)
     frame = frame.sort_values(["nodule_uid", "k"], kind="stable").reset_index(drop=True)

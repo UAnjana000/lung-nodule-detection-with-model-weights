@@ -40,7 +40,7 @@ if [ ! -x /content/venv/bin/python ]; then
     t_restore0=$(python3 -c 'import time; print(time.time())')
     uv venv --seed --system-site-packages --python python3 /content/venv
     rm -rf /tmp/venv_parts && mkdir -p /tmp/venv_parts
-    rclone copy "${VENV_REMOTE}/parts" /tmp/venv_parts --config "$RCLONE_CFG" --transfers 8 --drive-chunk-size 64M
+    rclone copy "${VENV_REMOTE}/parts" /tmp/venv_parts --config "$RCLONE_CFG" --transfers 1 --tpslimit 2 --drive-chunk-size 64M
     cat /tmp/venv_parts/part_* | tar -xzf - -C /content/venv
     rm -rf /tmp/venv_parts
     t_restore1=$(python3 -c 'import time; print(time.time())')
@@ -59,7 +59,7 @@ if [ ! -x /content/venv/bin/python ]; then
     rm -rf /tmp/venv_parts && mkdir -p /tmp/venv_parts
     tar -czf - -C /content/venv . | split -b 64M - /tmp/venv_parts/part_
     rclone purge "${VENV_REMOTE}" --config "$RCLONE_CFG" 2>/dev/null || true
-    rclone copy /tmp/venv_parts "${VENV_REMOTE}/parts" --config "$RCLONE_CFG" --transfers 8 --drive-chunk-size 64M
+    rclone copy /tmp/venv_parts "${VENV_REMOTE}/parts" --config "$RCLONE_CFG" --transfers 1 --tpslimit 2 --drive-chunk-size 64M
     /content/venv/bin/pip freeze > /tmp/requirements.colab.lock
     echo "ok" > /tmp/READY
     rclone copy /tmp/requirements.colab.lock "${VENV_REMOTE}/" --config "$RCLONE_CFG"
@@ -117,6 +117,6 @@ rclone copy gdrive:lungscope/rescue/jl_derived_rescue.tar /tmp/ --config "$RCLON
 t1=$(python3 -c 'import time; print(time.time())')
 sz=$(wc -c < /tmp/jl_derived_rescue.tar | tr -d ' ')
 sha=$(sha256sum /tmp/jl_derived_rescue.tar | awk '{print $1}')
-rm -f /tmp/jl_derived_rescue.tar
 python3 -c "dt=max(0.001, $t1-$t0); print(f'COLAB_GDRIVE_PULL bytes=$sz sha256=$sha seconds={dt:.2f} mib_s={($sz/1048576)/dt:.2f}')"
+echo "  leaving /tmp/jl_derived_rescue.tar for the step that unpacks it"
 echo "BOOTSTRAP_OK=yes"

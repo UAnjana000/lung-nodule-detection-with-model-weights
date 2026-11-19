@@ -119,6 +119,13 @@ def monkeypatch_module():
     patcher = MonkeyPatch()
     yield patcher
     patcher.undo()
+    # The env var is restored, but settings and the augment config are cached. Without a
+    # reload the next test file keeps reading this module's temporary data directory.
+    from lungscope.augment import reload_augment_config
+    from lungscope.settings import reload_settings
+
+    reload_settings()
+    reload_augment_config()
 
 
 # ------------------------------------------------------------------ shapes

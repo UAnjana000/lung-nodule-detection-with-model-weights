@@ -4,10 +4,10 @@ Live session memory. Read this before touching code. Keep under 300 lines; appen
 
 ## Status
 
-- Current step: **07 passed**
-- State: **Step 07 local gate is green on the phantom. Step 06 caches stay on Drive. No Colab assignment is running.**
-- Last passed gate: step 07 (`step-07-pass`)
-- Last commit: `step 07: measure nodule diameter, volume, and LPS centroid`
+- Current step: **08 passed**
+- State: **The offline `mix` set is on Drive. The detector cache was not restored.**
+- Last passed gate: step 08 (`step-08-pass`)
+- Last commit: `step 08: archive the offline mix set and keep its index on the training split`
 - Blocker: none.
 
 ## Resume here (Execution Plan — Stages A to E)
@@ -90,14 +90,14 @@ Iteration 1 measured the build, then the upload path was fixed. Iteration 2 fini
 ```
 
 Tagged `step-07-pass`.
-- **Step 08:** code is in `src/lungscope/augment/` and `configs/augment.yaml`. The Colab CPU run has not been recorded yet.
+- **Step 08:** passed. `gdrive:lungscope/caches/augmented_mix/` has `READY`, **16** shards, **7,904** sample directories, **31,617** files, **20,814,755,380** bytes (**19.385 GiB**), `tar_bytes` **20,882,636,800**. Nodule restore on the private Drive client was **12/12** shards and **2,388** files. The first gate run was `1 failed, 37 passed, 2 skipped in 107.86s` because the local tests left settings pointed at a 40-row temporary index. After reloading settings, the same restored caches returned `GATE08_RC 0`. Workstation `tests/step08/local`: `35 passed, 1 skipped in 241.60s`. Tagged `step-08-pass`.
 - **Splits (`splits/{train,val,test}.csv`):** Frozen at `706 / 152 / 152` patients. Test split stays closed until Step 13.
 
 ## Active jobs
 
 | What | Command | State |
 | --- | --- | --- |
-| none | — | Colab assignments `0`. JarvisLabs machine `571889` stays paused. Filesystem `4499` is not deleted. |
+| none | — | Step 08 archive is on Drive. JarvisLabs machine `571889` stays paused. Filesystem `4499` is not deleted. |
 
 ## Function map (delta since `docs/HISTORY.md` snapshot)
 
@@ -118,4 +118,4 @@ Full Step 00–05 function map is preserved in `docs/HISTORY.md`. Additions / ac
 
 ## Next command
 
-Step 08 on one Colab CPU-HighMem session. Restore only the nodule cache. Do not restore or rebuild the detector cache.
+Step 09 on one Colab L4. Restore `gdrive:lungscope/caches/detector/` one shard at a time. Do not restore it for Steps 10–12.
