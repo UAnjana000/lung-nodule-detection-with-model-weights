@@ -407,7 +407,7 @@ def classify_remote_failure(text: str) -> str:
     """
     lowered = text.lower()
     fatal_markers = (
-        "valueerror",
+        "modulenotfounderror",
         "detectorshapeerror",
         "non-finite",
         "nan",

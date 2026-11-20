@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from colab_stage_c import _dir_stats, step1_unpack_and_rewrite_manifests  # noqa: E402
 from colab_step08 import _download_one, _list_remote_shards  # noqa: E402
 

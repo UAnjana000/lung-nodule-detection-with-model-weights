@@ -111,8 +111,9 @@ def step1_unpack_and_rewrite_manifests(data_dir: Path, repo_root: Path) -> None:
     nodules.to_parquet(nodules_src, index=False)
 
     repo_nodules = repo_root / "data" / "nodules.parquet"
-    repo_nodules.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(nodules_src, repo_nodules)
+    if nodules_src.resolve() != repo_nodules.resolve():
+        repo_nodules.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(nodules_src, repo_nodules)
 
     from lungscope.data.splits import assert_no_leakage
     from lungscope.settings import reload_settings

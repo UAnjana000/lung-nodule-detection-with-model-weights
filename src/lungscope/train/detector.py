@@ -475,6 +475,8 @@ def overfit_two_scans(cfg: dict, cache_dir: Path, steps: int = 40) -> dict:
         scaled = _window_unit(array, float(lo), float(hi))
         boxes = [box["box"] for box in record["positives"]]
         samples.append((scaled, boxes, meta.get("series_uid")))
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
     losses: list[float] = []
     classification: list[float] = []
     regression: list[float] = []
@@ -495,7 +497,7 @@ def overfit_two_scans(cfg: dict, cache_dir: Path, steps: int = 40) -> dict:
                 flush=True,
             )
     ratio = losses[-1] / losses[0] if losses and losses[0] else 1.0
-    return {
+    report = {
         "steps": len(losses),
         "first": losses[0],
         "last": losses[-1],
@@ -507,6 +509,9 @@ def overfit_two_scans(cfg: dict, cache_dir: Path, steps: int = 40) -> dict:
         "scale": "production" if _is_production_scale(cfg, patch_size) else "reduced",
         "series_uids": [sample[2] for sample in samples],
     }
+    if device.type == "cuda":
+        report["gpu_peak_mib"] = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
+    return report
 
 
 def train(cfg: dict, *, resume: bool = False, tiny: bool = False, cache_dir: Path | None = None, max_steps: int | None = None) -> dict:
@@ -592,13 +597,108 @@ def train(cfg: dict, *, resume: bool = False, tiny: bool = False, cache_dir: Pat
     }
 
 
+def match_phantom_spheres(predictions_lps, truths, *, tolerance_mm: float = 3.0) -> dict:
+    """Match detections to phantom spheres. The 6 mm sphere may be missed.
+
+    ``passed`` requires the 8 mm and 12 mm spheres, and no other diameter, to lie
+    within ``tolerance_mm``. A missed 6 mm sphere is recorded and does not fail.
+    """
+    remaining = [dict(item) for item in predictions_lps]
+    rows = []
+    for truth in truths:
+        centre = np.asarray(truth["center_xyz_mm"], dtype=np.float64)
+        best_distance = None
+        best_index = None
+        for index, prediction in enumerate(remaining):
+            distance = float(np.linalg.norm(np.asarray(prediction["center_xyz"], dtype=np.float64) - centre))
+            if best_distance is None or distance < best_distance:
+                best_distance = distance
+                best_index = index
+        hit = best_distance is not None and best_distance <= float(tolerance_mm)
+        chosen = remaining.pop(best_index) if hit and best_index is not None else None
+        rows.append(
+            {
+                "name": truth.get("name"),
+                "diameter_mm": float(truth["diameter_mm"]),
+                "distance_mm": best_distance,
+                "hit": bool(hit),
+                "score": None if chosen is None else chosen.get("score"),
+            }
+        )
+    required = [row for row in rows if row["diameter_mm"] != 6.0]
+    return {
+        "tolerance_mm": float(tolerance_mm),
+        "rows": rows,
+        "passed": bool(required) and all(row["hit"] for row in required),
+    }
+
+
+def evaluate_phantom(cfg: dict, phantom_dir: Path, weights_path: Path) -> dict:
+    """Run the strict-loaded bundle on the synthetic phantom and score centres in LPS mm."""
+    import nibabel as nib
+
+    from lungscope.io.load import load_scan
+    from lungscope.models.detector import load_detector_checkpoint
+    from lungscope.preprocess.pipeline import _ras_geometry
+
+    phantom_dir = Path(phantom_dir)
+    scan = load_scan(phantom_dir / "phantom.mhd")
+    spacing = tuple(float(v) for v in cfg.get("spacing_xyz", (0.703125, 0.703125, 1.25)))
+    array_zyx, affine_zyx = _ras_geometry(scan, spacing)
+    canonical = nib.as_closest_canonical(nib.Nifti1Image(np.asarray(array_zyx), np.asarray(affine_zyx)))
+    volume = np.asarray(canonical.dataobj, dtype=np.float32)
+    affine = np.asarray(canonical.affine, dtype=np.float64)
+    lo, hi = cfg.get("window", [-1024.0, 300.0])
+    scaled = _window_unit(volume, float(lo), float(hi))
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = build_detector(cfg.get("arch_args")).to(device)
+    blob = torch.load(weights_path, map_location="cpu", weights_only=False)
+    load_detector_checkpoint(model, blob)
+    tensor = prepare_detector_image(scaled, device=device)
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    model.eval()
+    with torch.no_grad():
+        detections = model(tensor, use_inferer=True)
+    predictions = []
+    if detections:
+        found = detections[0]
+        boxes = found["boxes"].detach().cpu().numpy()
+        scores = found.get("labels_scores", found.get("label_scores"))
+        if torch.is_tensor(scores):
+            scores = scores.detach().cpu().numpy()
+        else:
+            scores = np.ones(len(boxes), dtype=np.float64)
+        for box, score in zip(boxes, scores):
+            centre = (np.asarray(box[:3], dtype=np.float64) + np.asarray(box[3:], dtype=np.float64)) / 2.0
+            lps = ras_point_to_lps(voxel_xyz_to_ras_mm(centre, affine))
+            predictions.append({"center_xyz": [float(v) for v in lps], "score": float(score)})
+    truth = json.loads((phantom_dir / "truth.json").read_text(encoding="utf-8"))
+    matched = match_phantom_spheres(predictions, truth["spheres"])
+    matched["n_detections"] = len(predictions)
+    matched["image_shape"] = tuple(int(v) for v in tensor.shape)
+    matched["scale"] = "production" if _is_production_scale(cfg, cfg.get("patch_size", (192, 192, 80))) else "reduced"
+    if device.type == "cuda":
+        matched["gpu_peak_mib"] = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
+    return matched
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("configs/detector.yaml"))
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--tiny", action="store_true")
+    parser.add_argument("--phantom", type=Path, default=None, help="phantom directory with phantom.mhd and truth.json")
+    parser.add_argument("--weights", type=Path, default=None, help="bundle checkpoint for the phantom run")
     args = parser.parse_args(argv)
-    print(train(load_yaml(args.config), resume=args.resume, tiny=args.tiny))
+    cfg = load_yaml(args.config)
+    if args.phantom is not None:
+        if args.weights is None:
+            raise SystemExit("phantom evaluation needs --weights")
+        result = evaluate_phantom(cfg, args.phantom, args.weights)
+        print("STEP09_PHANTOM " + json.dumps(result))
+        return 0 if result["passed"] else 1
+    print(train(cfg, resume=args.resume, tiny=args.tiny))
     return 0
 
 

@@ -221,7 +221,23 @@ def test_guard_retries_only_transient_failures_and_refuses_keep() -> None:
     assert guard.main(["exec", "true", "--keep"]) == 1
 
 
-def test_bare_step09_refuses_to_download_every_shard() -> None:
+def test_phantom_match_keeps_the_six_millimetre_miss() -> None:
+    from lungscope.train.detector import match_phantom_spheres
+
+    truths = [
+        {"name": "solid_8mm", "diameter_mm": 8.0, "center_xyz_mm": [0.0, 0.0, 0.0]},
+        {"name": "ground_glass_12mm", "diameter_mm": 12.0, "center_xyz_mm": [30.0, 0.0, 0.0]},
+        {"name": "calcified_6mm", "diameter_mm": 6.0, "center_xyz_mm": [60.0, 0.0, 0.0]},
+    ]
+    predictions = [
+        {"center_xyz": [1.0, 0.0, 0.0], "score": 0.9},
+        {"center_xyz": [32.0, 0.0, 0.0], "score": 0.8},
+    ]
+    matched = match_phantom_spheres(predictions, truths)
+    assert matched["passed"] is True
+    assert matched["rows"][2]["hit"] is False
+    predictions[0]["center_xyz"] = [4.0, 0.0, 0.0]
+    assert match_phantom_spheres(predictions, truths)["passed"] is False
     step = _load_script("colab_step09.py")
     assert step.main([]) == 2
 

@@ -4,11 +4,11 @@ Live session memory. Read this before touching code. Keep under 300 lines; appen
 
 ## Status
 
-- Current step: **09, Gate A revalidated**
-- State: **Local detector corrections passed (57 tests). Colab balance 94.40 units, 0 assignments, 0.00/hr while idle. Gates B–D are authorized up to 3.88 units.**
+- Current step: **09, Gate C passed, Gate D failed**
+- State: **40-step overfit ratio 0.0698. Phantom 8 mm at 2.72 mm and 6 mm at 2.65 mm; 12 mm nearest detection is 4.88 mm, outside the 3 mm gate. No tag.**
 - Last passed gate: step 08 (`step-08-pass`)
-- Last commit: `step 08: archive the offline mix set and keep its index on the training split`
-- Blocker: none for Gate B. Do not contact JarvisLabs. Full training (Gate E and later GPU runs) needs a new cost approval after the smoke step is measured.
+- Last commit: `caaae33` plus the Gate C/D runner that is not yet committed
+- Blocker: do not rerun the phantom until the 12 mm localization is explained. Gate E is not started. Balance **93.64** units, **0** assignments. While the L4 was assigned the rate read **1.94/hr**.
 
 ## Resume here (Execution Plan — Stages A to E)
 
@@ -97,7 +97,7 @@ Tagged `step-07-pass`.
 
 | What | Command | State |
 | --- | --- | --- |
-| Gate B starting | `python scripts/colab_guard.py exec` with a 30 minute cap | Balance 94.40, usage 0.00/hr, 0 assignments (measured before launch). |
+| none | — | L4 stopped after Gate D. Balance 93.64, rate 0.00/hr, 0 assignments. |
 
 ## Function map (delta since `docs/HISTORY.md` snapshot)
 
@@ -118,4 +118,4 @@ Full Step 00–05 function map is preserved in `docs/HISTORY.md`. Additions / ac
 
 ## Next command
 
-Gate B on one Colab L4, 30 minute cap: `python scripts/colab_step09.py --shards 0 --overfit --steps 1`. Do not restore shards 1–42. Do not contact JarvisLabs.
+Do not launch another GPU. Gate C passed (ratio 0.0698, peak 3891.7 MiB, 29.5 s). Gate D failed: the 12 mm sphere's nearest detection is 4.88 mm away. Explain that miss before repeating it.
