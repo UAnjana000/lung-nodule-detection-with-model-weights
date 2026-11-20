@@ -1,6 +1,8 @@
 # STEPS.md — the build, one gated step at a time
 
-This file is the plan. It does not change. `MODEL.md` records progress.
+This file is the plan. Gate numbers do not change. `MODEL.md` records progress.
+
+Infrastructure, 2026-11-20: live compute is Google Colab and persistent storage is Google Drive (`gdrive:lungscope/`). The workstation is for local tests. JarvisLabs is retired and must not be contacted. Steps 00–08 already passed under the earlier layout; their gate lines stay as the record of what passed.
 
 ## Operating rules (read every session)
 
@@ -14,7 +16,7 @@ This file is the plan. It does not change. `MODEL.md` records progress.
 8. Secrets live only in `.env`. Read them through `lungscope.settings`. Never print, log, echo or commit a secret value. Never put one in a command line.
 9. Nothing from `data/`, `runs/` or `storage/` is ever committed.
 10. The test split is not opened before step 13. Validation is for choosing; test is for one final report.
-11. GPU work, downloads and data-dependent gates run on Jarvis Labs exactly as `JARVIS.md` says. Anything longer than 10 minutes is a detached `jl run ... --json`; write its `run_id` under Active jobs in `MODEL.md` and commit before you wait. Every training script must accept `--resume`. **The instance is paused by default: run every gate, job and one-off remote command through `python scripts/idle_guard.py gate|job|exec|guard`, which resumes, runs and then pauses in a `finally`. A bare `jl exec` or `jl resume` is forbidden — it leaks the instance and each resume can return a new `machine_id`; use `exec` and read the id the guard prints.** Never leave the instance Running with no job on it.
+11. GPU work and data-dependent gates run on Google Colab through `python scripts/colab_guard.py`. Persistent files live on Google Drive (`gdrive:lungscope/`). Do not contact JarvisLabs, even if Drive fails. The historical pause contract stays in source so the step 01 gate still reads it: **The instance is paused by default: run every gate, job and one-off remote command through `python scripts/idle_guard.py gate|job|exec|guard`, which resumes, runs and then pauses in a `finally`. A bare `jl exec` or `jl resume` is forbidden.** `scripts/idle_guard.py` now refuses to execute `jl`. Active training uses `colab_guard.py`, checkpoints to Drive, and accepts `--resume`.
 12. Try everything first on the tiny set (the phantom plus 5 real scans) before the full dataset.
 13. When a function is written, add it to the `MODEL.md` function map in the same step.
 14. Do not invent numbers. Every metric in any file comes from a command you ran.

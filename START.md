@@ -8,15 +8,17 @@ You are building LungScope: a 3D lung-nodule detection, segmentation and charact
 2. `STEPS.md` — open ONLY the "Operating rules" section and the one step that `MODEL.md` names as current.
 3. The files listed under "Read first" in that step. Nothing else.
 4. `ARCHITECTURE.md` — only the sections the step points you to.
-5. `JARVIS.md` — whenever the step needs a GPU, data or a gate run. All of that happens on Jarvis Labs.
+5. `ENVIRONMENT.md` — whenever the step needs a GPU, data or a gate run. Live compute is Google Colab and persistent storage is Google Drive (`python scripts/colab_guard.py`, `gdrive:lungscope/`). Do not contact JarvisLabs. `JARVIS.md` is a historical record only.
 
 Do not scan the repository to work out what exists. `MODEL.md` has a function map for that. If `MODEL.md` and the code disagree, fix `MODEL.md` first, then continue.
 
 ## The loop
 
-1. Read `MODEL.md`. Find `Current step`.
+1. Read `MODEL.md`. Find `Current step` and `Resume here`.
 2. If `Status` is `BLOCKED`, stop and show the human the blocker. Do nothing else.
-3. If `Active jobs` lists a running job, check it with `python scripts/idle_guard.py exec "tail -50 <log>"` before starting anything new. If `Compute` shows the instance paused and the step needs it, use `python scripts/idle_guard.py ensure` — do not `jl resume` by hand, because the id can change and the guard records it. If the instance is Running with nothing on it, `python scripts/idle_guard.py pause` parks it.
+3. Check active compute before starting anything new:
+   - **Colab:** check `python scripts/colab_guard.py status` before allocating. Every remote command goes through `colab_guard.py`, which stops the VM in a `finally`. Checkpoints go to `gdrive:lungscope/runs/`.
+   - **JarvisLabs:** do not call it. `scripts/idle_guard.py` refuses `jl`.
 
 **Never type a bare `jl exec` or `jl resume`.** Raw `jl exec` was what kept the instance Running
 for a whole session on 2026-11-10; the guard's `exec` subcommand is the safe form and pauses in a

@@ -3,6 +3,72 @@
 Written at steps 01 and 16. Every value here is copied from a command that actually ran on
 the instance; nothing is estimated. A value still marked `PENDING` has not been measured yet.
 
+## Override — 2026-11-20 (JarvisLabs retired)
+
+Live remote compute is **Google Colab**. Persistent storage is **Google Drive** (`gdrive:lungscope/`). The workstation runs local tests. Do not call `jl`, do not resume a JarvisLabs instance, and do not read `/home/jl_fs`, including when Drive fails. `scripts/idle_guard.py` refuses `jl`. `python scripts/colab_guard.py` is the only remote runner.
+
+The historical measurements below stay because the step 01 gate checks that this file mentions `/home/lungscope/.venv`, `jl create` and `jl run`, and that no table row contains `PENDING`.
+
+## Override — 2026-11-12 (Google Colab primary compute)
+
+The human moved remote compute from JarvisLabs to **Google Colab Pro** backed by **Google AI Pro (5 TB Google Drive)**. Gate numbers and contracts in `STEPS.md` do not change. JarvisLabs (`lungscope-l4`, `fs_id` 4499) stays **Paused** as backup storage until the human sees the Drive verification and explicitly approves deletion.
+
+### Workstation tools & skills (measured 2026-11-12)
+
+| Tool / Skill | Measured value | Notes |
+| --- | --- | --- |
+| `colab` CLI | `0.8.0` (`%APPDATA%\Python\Python313\Scripts\colab.exe`) | Auth configured (`oauth2`); `colab usage` = `99.53` compute units, `0.00/hr`, `0` assignments |
+| `rclone` CLI | `v1.76.0` (WinGet) | `rclone about gdrive:` = `5 TiB` total, `4.925 TiB` free; write/delete verified on `gdrive:lungscope/` |
+| Drive credentials | `%USERPROFILE%\colab_token.txt`, `%APPDATA%\rclone\rclone.conf` | Outside repo; filenames blocked in `.gitignore` and `scripts/precommit_guard.py` |
+| `colab-operator` skill | `.claude/skills/colab-operator/SKILL.md` (and `~/.claude/skills/`, `~/.cursor/skills/`) | Official skill exported from `colab skill` |
+| `jarvislabs` skill | `C:\Users\uanja\.claude\skills\jarvislabs\SKILL.md` | Used only for guarded backup reads (`scripts/idle_guard.py`) |
+
+### Why hybrid transfer + Colab CPU build replaces bulk JarvisLabs copy
+
+Measured on 2026-11-12 via `scripts/gdrive_probe.py` (machine `571889`, paused immediately after):
+- `100 MiB` from JarvisLabs `/home/jl_fs` to `gdrive:` took `244.324 s` = **`0.409 MiB/s`**.
+- Full `/home/jl_fs/data` is **`200.52 GiB` (`215,313,204,088` bytes)**. At `0.409 MiB/s`, copying everything from JarvisLabs would take **`139.4 hours` (~`₹5,757`)**, exceeding the **`₹294.49`** JarvisLabs balance (`~7.1 hours` max at `₹41.31/hr`).
+- Public raw datasets (`lidc_idri`, `luna16`, MONAI bundle) download directly inside Google Colab's network onto `/content` at datacenter speeds on a **CPU session (~`0.08` units/hr)**.
+- Only the irreplaceable Step 04–05 derived artifacts (`data/processed/masks` `170.6 MB` / `2,647` files, `data/manifests` `195 KB` / `4` files, and `nodules.parquet`) are packed into **one `.tar` archive (`~175 MB`)** and copied from JarvisLabs in a single ~5–7 minute guarded wake (~`₹4–6`), then JarvisLabs is parked at `₹0/hr`.
+
+### Google Drive & Colab VM layout
+
+Google Drive (`gdrive:lungscope/`) is persistent storage (Colab `/content` is wiped when a session stops). Large multi-file directories are stored on Drive as `.tar` archives to avoid Google Drive's ~2 files/sec small-file API bottleneck, and unpacked onto local `/content/lungscope_data/` inside each session:
+
+```text
+gdrive:lungscope/
+  rescue/jl_derived_rescue.tar      # manifests + 2,647 consensus masks + nodules.parquet from JarvisLabs
+  caches/nodules_cache.tar          # 2,388 nodule 128^3 .npz crops (~6.2 GB), built & verified on Colab CPU
+  caches/detector_cache.tar         # 857 RAS .nii.gz + .boxes.json (~60.6 GB), built & verified on Colab CPU
+  caches/augmented_step08.tar       # offline augmented set + LIDC XMLs from step 08
+  venv/                             # persistent Python wheelhouse / venv archive
+  runs/                             # training checkpoints synced every epoch (--resume)
+  model_weights_staging/            # staged checkpoints + metadata JSON before local pull
+  logs/                             # gate and training logs
+```
+
+Environment variables exported inside Colab sessions (no hardcoded `/home/jl_fs` in `src/` or `backend/`):
+
+```text
+LUNGSCOPE_DATA_DIR        = /content/lungscope_data/data
+LUNGSCOPE_RUNS_DIR        = /content/lungscope_data/runs          # mirrored to gdrive:lungscope/runs/
+LUNGSCOPE_STORAGE_DIR     = /content/lungscope_data/storage
+LUNGSCOPE_WEIGHTS_STAGING = /content/lungscope_data/model_weights_staging
+PYTHONPATH                = /content/lungscope/src
+```
+
+### Colab runtime & persistent venv (measured 2026-11-12, Stage B)
+
+Measured on Colab CPU (`m-s-usw3b3-20yc77t6k6w20`, Standard: `2` CPUs, `12 GiB` RAM, `226 GiB` free disk; and `m-hm-ase1a0-2s11zbs4en9gk`, High-RAM: `8` CPUs, `50 GiB` RAM, `226 GiB` free disk; OS `Linux 6.6.159+ x86_64`):
+
+- **Session guard (`scripts/colab_guard.py`):** stdlib-only wrapper mirroring `scripts/idle_guard.py`. Every Colab command (`exec`, `gate`, `job`, `status`, `stop-all`) allocates an isolated session state file (`~/.config/colab-cli/guard_<name>.json`), uploads a clean LF-normalized repo archive plus `%APPDATA%\rclone\rclone.conf` outside the repo (`/root/.config/rclone/rclone.conf`, `0600`), streams live output with `--timeout 0`, and runs `colab stop` + `Client.unassign` in a `finally` block.
+- **Measured CPU unit rates:** Standard CPU ~`0.08` units/hr; High-RAM CPU (`--high-mem`, `8` CPUs / `50 GiB` RAM) ~`0.27` units/hr (`0.07` units over `15.3 min`).
+- **Winning Python interpreter:** Colab image **CPython `3.13.18`** via `uv venv --seed --system-site-packages --python python3 /content/venv` + `pip install -r requirements.txt` (`444 MiB` overlay built in `13.60 s`, archived in 64 MiB parts to `gdrive:lungscope/venv/cp313` in `61.28 s`). Because `--system-site-packages` is enabled, CPU sessions inherit `torch 2.14.1+cpu` and L4 GPU sessions inherit `torch 2.14.1+cu130` without duplicating CUDA wheels.
+- **Google Drive pull speed inside Colab:** `173,107,200` B (`jl_derived_rescue.tar`, SHA-256 verified) pulled in `10.34 s` = **`15.96 MiB/s`**.
+- **Verified imports on Colab (`scripts/colab_bootstrap.sh`, 2026-11-12):**
+  `Python 3.13.18`, `torch 2.14.1`, `monai 1.6.1`, `ignite 0.5.5`, `fire 0.7.1`, `SimpleITK 2.5.7`, `pydicom 3.0.2`, `pylidc 0.2.3`, `nibabel 5.4.2`, `numpy 2.4.6`, `scipy 1.16.3`, `skimage 0.25.2`, `sklearn 1.6.1`, `pandas 2.2.3`, `pyarrow 23.0.1`, `lxml 6.1.3`, `yaml 6.0.3`, `pydantic 2.14.2`, `pydantic_settings 2.16.2`, `fastapi 0.141.1`, `idc_index 0.13.4`, `pytest 8.4.2`, `lungscope 0.1.0`.
+- **Historical JarvisLabs gate command (kept in `docs/HISTORY.md` and `scripts/remote_*.sh` for Step 01 tests):** `python scripts/idle_guard.py gate NN` / `scripts/remote_test.sh NN`. Active Colab command: `python scripts/colab_guard.py gate NN` (CPU by default, `--gpu L4` when CUDA is required).
+
 ## Local workstation
 
 | Item | Value |

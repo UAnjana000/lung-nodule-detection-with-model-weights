@@ -18,14 +18,46 @@ holds at least as many ``.dcm`` files as IDC reports instances for that series.
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
+import os
 import sys
+import threading
 import time
 from pathlib import Path
 
 from lungscope.settings import get_settings
 
 COLLECTION = "lidc_idri"
+DIR_TEMPLATE = "%PatientID/%StudyInstanceUID/%SeriesInstanceUID"
+HEARTBEAT_SECONDS = 30.0
+
+
+def _preferred_sources() -> tuple[str, ...]:
+    """Inside Google Colab (/content), pull from IDC's GCS mirror first, falling back to AWS."""
+    override = os.environ.get("LUNGSCOPE_IDC_SOURCE", "").strip().lower()
+    if override in ("gcs", "aws"):
+        return (override,)
+    if Path("/content").is_dir():
+        return ("gcs", "aws")
+    return ("aws",)
+
+
+def _download_series_batch(client, series_uids: list[str], root: Path, source: str) -> None:
+    kwargs: dict = {
+        "seriesInstanceUID": series_uids,
+        "downloadDir": str(root),
+        "dirTemplate": DIR_TEMPLATE,
+        "quiet": True,
+        "show_progress_bar": False,
+    }
+    try:
+        params = inspect.signature(client.download_dicom_series).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "source_bucket_location" in params:
+        kwargs["source_bucket_location"] = source
+    client.download_dicom_series(**kwargs)
 
 
 def _series_frame():
@@ -48,7 +80,38 @@ def _series_frame():
 def _count_dcm(folder: Path) -> int:
     if not folder.is_dir():
         return 0
-    return sum(1 for p in folder.rglob("*") if p.is_file() and p.suffix.lower() == ".dcm")
+    total = 0
+    for _, _, filenames in os.walk(folder):
+        for name in filenames:
+            if name.lower().endswith(".dcm"):
+                total += 1
+    return total
+
+
+def _is_complete(got: int, expected: int) -> bool:
+    return got >= expected if expected > 0 else got > 0
+
+
+def _run_with_heartbeat(targets: list[Path], started: float, fn) -> None:
+    stop_event = threading.Event()
+
+    def _beat() -> None:
+        while not stop_event.wait(HEARTBEAT_SECONDS):
+            present_dirs = sum(1 for t in targets if t.is_dir())
+            elapsed = time.time() - started
+            print(
+                f"  [heartbeat {elapsed:6.0f}s] {present_dirs:,}/{len(targets):,} "
+                f"series folders materialized...",
+                flush=True,
+            )
+
+    worker = threading.Thread(target=_beat, name="lidc-heartbeat", daemon=True)
+    worker.start()
+    try:
+        fn()
+    finally:
+        stop_event.set()
+        worker.join(timeout=1.0)
 
 
 def download(limit: int | None, root: Path, manifest: Path | None) -> int:
@@ -64,40 +127,106 @@ def download(limit: int | None, root: Path, manifest: Path | None) -> int:
     started = time.time()
     done = skipped = failed = 0
     failures: list[dict] = []
+    pending: list[tuple[int, str, str, str, Path, int, float]] = []
 
     for position, row in enumerate(frame.itertuples(index=False), start=1):
-        patient = row.PatientID
-        study = row.StudyInstanceUID
-        series = row.SeriesInstanceUID
+        patient = str(row.PatientID)
+        study = str(row.StudyInstanceUID)
+        series = str(row.SeriesInstanceUID)
         target = root / patient / study / series
         expected = int(row.instanceCount or 0)
+        size_mb = float(getattr(row, "size_mb", 0.0) or 0.0)
 
         have = _count_dcm(target)
         if expected and have >= expected:
             skipped += 1
             continue
+        pending.append((position, patient, study, series, target, expected, size_mb))
 
-        try:
-            client.download_dicom_series(
-                seriesInstanceUID=[series],
-                downloadDir=str(root),
-                dirTemplate=f"%PatientID/%StudyInstanceUID/%SeriesInstanceUID",
-                quiet=True,
-                show_progress_bar=False,
+    if pending:
+        sources = _preferred_sources()
+        pending_uids = [item[3] for item in pending]
+        pending_targets = [item[4] for item in pending]
+        pending_gb = sum(item[6] for item in pending) / 1024.0
+        bulk_error: str | None = None
+
+        for source in sources:
+            still_missing = [
+                item[3]
+                for item in pending
+                if not _is_complete(_count_dcm(item[4]), item[5])
+            ]
+            if not still_missing:
+                break
+            print(
+                f"downloading {len(still_missing):,} series (~{pending_gb:.1f} GB; "
+                f"{skipped:,} already complete) in a single bulk s5cmd batch "
+                f"(source={source})...",
+                flush=True,
             )
-        except Exception as exc:  # noqa: BLE001 - one bad series must not end the run
-            failed += 1
-            failures.append({"series_uid": series, "patient_id": patient, "error": str(exc)})
-            print(f"[{position}/{len(frame)}] FAIL {patient} {series}: {exc}", flush=True)
-            continue
+            try:
+                _run_with_heartbeat(
+                    pending_targets,
+                    started,
+                    lambda uids=still_missing, src=source: _download_series_batch(
+                        client, uids, root, src
+                    ),
+                )
+                bulk_error = None
+                break
+            except Exception as exc:  # noqa: BLE001 - try fallback mirror, then per-series retry
+                bulk_error = str(exc)
+                print(
+                    f"bulk pass from {source} reported an error ({exc}); "
+                    "checking remaining series...",
+                    flush=True,
+                )
 
-        done += 1
-        got = _count_dcm(target)
+        retry_source = sources[-1]
+        total_slices = 0
+        for position, patient, study, series, target, expected, _ in pending:
+            got = _count_dcm(target)
+            if _is_complete(got, expected):
+                done += 1
+                total_slices += got
+                continue
+
+            retry_error: str | None = None
+            try:
+                _download_series_batch(client, [series], root, retry_source)
+            except Exception as exc:  # noqa: BLE001 - one bad series must not end the run
+                retry_error = str(exc)
+
+            got = _count_dcm(target)
+            if retry_error is None and _is_complete(got, expected):
+                done += 1
+                total_slices += got
+                print(
+                    f"[{position}/{len(frame)}] RECOVERED {patient} {series} "
+                    f"slices={got}/{expected}",
+                    flush=True,
+                )
+            else:
+                failed += 1
+                reason = (
+                    retry_error
+                    or bulk_error
+                    or f"incomplete slice count: got {got}, expected {expected}"
+                )
+                failures.append(
+                    {"series_uid": series, "patient_id": patient, "error": reason}
+                )
+                print(
+                    f"[{position}/{len(frame)}] FAIL {patient} {series} "
+                    f"slices={got}/{expected}: {reason}",
+                    flush=True,
+                )
+
         elapsed = time.time() - started
         rate = (done + skipped) / elapsed * 60 if elapsed else 0.0
         print(
-            f"[{position}/{len(frame)}] {patient} {series} slices={got}/{expected} "
-            f"({rate:.1f} series/min)",
+            f"verified {done:,} downloaded + {skipped:,} cached series "
+            f"({total_slices:,} new slices) in {elapsed:.1f}s ({rate:.1f} series/min)",
             flush=True,
         )
 

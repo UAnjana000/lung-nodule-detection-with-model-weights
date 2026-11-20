@@ -1,0 +1,33 @@
+# Step 09 detector. Spacing, window and box mode stay the bundle's; see configs/preprocess.yaml.
+model: detector
+bundle: lung_nodule_ct_detection
+spacing_xyz: [0.703125, 0.703125, 1.25]
+patch_size: [192, 192, 80]
+# Bundle inference uses a 512×512×192 sliding window. That window is set on the detector
+# and is not this training patch.
+window: [-1024.0, 300.0]
+box_mode: cccwhd
+# The published bundle trains at 1e-2. Fine-tuning uses one tenth of that.
+bundle_lr: 0.01
+lr: 0.001
+weight_decay: 0.00003
+recipe: mix
+epochs: 50
+tiny_steps: 2
+benchmark_steps: 40
+arch_args:
+  # These match lung_nodule_ct_detection configs/train.json and configs/inference.json.
+  # returned_layers [1, 2] produces three feature maps (the two layers plus the extra pool).
+  # The previous [1, 2, 3] and the 8/16/32 anchors do not match the published checkpoint.
+  backbone: resnet50
+  num_classes: 1
+  n_input_channels: 1
+  returned_layers: [1, 2]
+  feature_map_scales: [1, 2, 4]
+  conv1_t_stride: [2, 2, 1]
+  conv1_t_size: [7, 7, 7]
+  size_divisible: [16, 16, 8]
+  base_anchor_shapes:
+    - [6, 8, 4]
+    - [8, 6, 5]
+    - [10, 10, 6]

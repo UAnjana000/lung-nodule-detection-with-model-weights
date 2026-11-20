@@ -4,11 +4,11 @@ Live session memory. Read this before touching code. Keep under 300 lines; appen
 
 ## Status
 
-- Current step: **08 passed**
-- State: **The offline `mix` set is on Drive. The detector cache was not restored.**
+- Current step: **09, Gate A revalidated**
+- State: **Local detector corrections passed (57 tests). Colab balance 94.40 units, 0 assignments, 0.00/hr while idle. Gates B–D are authorized up to 3.88 units.**
 - Last passed gate: step 08 (`step-08-pass`)
 - Last commit: `step 08: archive the offline mix set and keep its index on the training split`
-- Blocker: none.
+- Blocker: none for Gate B. Do not contact JarvisLabs. Full training (Gate E and later GPU runs) needs a new cost approval after the smoke step is measured.
 
 ## Resume here (Execution Plan — Stages A to E)
 
@@ -97,7 +97,7 @@ Tagged `step-07-pass`.
 
 | What | Command | State |
 | --- | --- | --- |
-| none | — | Step 08 archive is on Drive. JarvisLabs machine `571889` stays paused. Filesystem `4499` is not deleted. |
+| Gate B starting | `python scripts/colab_guard.py exec` with a 30 minute cap | Balance 94.40, usage 0.00/hr, 0 assignments (measured before launch). |
 
 ## Function map (delta since `docs/HISTORY.md` snapshot)
 
@@ -118,4 +118,4 @@ Full Step 00–05 function map is preserved in `docs/HISTORY.md`. Additions / ac
 
 ## Next command
 
-Step 09 on one Colab L4. Restore `gdrive:lungscope/caches/detector/` one shard at a time. Do not restore it for Steps 10–12.
+Gate B on one Colab L4, 30 minute cap: `python scripts/colab_step09.py --shards 0 --overfit --steps 1`. Do not restore shards 1–42. Do not contact JarvisLabs.

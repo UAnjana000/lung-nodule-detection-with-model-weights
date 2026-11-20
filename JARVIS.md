@@ -1,4 +1,6 @@
-# JARVIS.md — where things run
+# JARVIS.md — where things run (historical + backup reference)
+
+> **Retired (2026-11-20):** Do not contact JarvisLabs. Live compute is Google Colab and persistent storage is Google Drive. This file remains because the step 01 gate checks that it states the instance is **always paused** and names `scripts/idle_guard.py`. That script refuses to execute `jl`.
 
 The coding agent (Claude Code) runs on your own machine. Jarvis Labs is used only for compute and data. Use the `jarvislabs` skill for exact command syntax; this file fixes the layout and the rules.
 

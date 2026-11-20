@@ -391,8 +391,194 @@ print("__COLAB_GUARD_EXIT__=0")
             tar_path.unlink(missing_ok=True)
 
 
-def run_remote_shell(state_file: Path, session_name: str, shell_command: str, poll_sec: float = 15.0) -> int:
+class RecoveryPolicyError(ColabGuardError):
+    """The requested VM policy would bill without a bound, or would retry a code failure."""
+
+
+MAX_GRACE_SECONDS = 900.0
+MAX_TRANSIENT_RETRIES = 2
+
+
+def classify_remote_failure(text: str) -> str:
+    """``fatal`` code and data errors, ``transient`` infrastructure, otherwise ``unknown``.
+
+    Unknown is not retried. A line that contains both a programming error and a 403 is
+    fatal, so a tensor or checkpoint bug cannot hide inside a rate-limit message.
+    """
+    lowered = text.lower()
+    fatal_markers = (
+        "valueerror",
+        "detectorshapeerror",
+        "non-finite",
+        "nan",
+        "missing key",
+        "unexpected key",
+        "size mismatch",
+        "checkpoint incompatible",
+        "checkpoint rejected",
+        "invalid annotation",
+        "keyerror",
+        "assertionerror",
+        "typeerror",
+        "runtimeerror",
+    )
+    if any(marker in lowered for marker in fatal_markers):
+        return "fatal"
+    transient_markers = (
+        "ratelimitexceeded",
+        "rate_limit_exceeded",
+        "couldn't find the root directory",
+        "connection was lost",
+        "timeoutexpired",
+        "read timed out",
+        "temporarily unavailable",
+        "503 service",
+        "429",
+        "403",
+    )
+    if any(marker in lowered for marker in transient_markers):
+        return "transient"
+    return "unknown"
+
+
+def decide_after_failure(kind: str, attempt: int, retry_transient: int) -> str:
+    """Retry only a transient infrastructure failure, and only within the configured count."""
+    if kind == "transient" and attempt < retry_transient:
+        return "retry"
+    return "stop"
+
+
+def validate_recovery_policy(
+    *,
+    keep: bool,
+    grace_seconds: float,
+    max_runtime_seconds: float,
+    max_units: float,
+    retry_transient: int,
+) -> None:
+    """Refuse an unbounded VM and refuse a retry count that could loop."""
+    if keep:
+        raise RecoveryPolicyError(
+            "--keep would leave the VM billing after the training process exits. "
+            f"Use --grace-seconds, at most {int(MAX_GRACE_SECONDS)}, then the VM stops."
+        )
+    if grace_seconds < 0 or grace_seconds > MAX_GRACE_SECONDS:
+        raise RecoveryPolicyError(
+            f"--grace-seconds must be between 0 and {int(MAX_GRACE_SECONDS)}; got {grace_seconds}"
+        )
+    if max_runtime_seconds < 0:
+        raise RecoveryPolicyError(f"--max-runtime-seconds must be >= 0; got {max_runtime_seconds}")
+    if max_units < 0:
+        raise RecoveryPolicyError(f"--max-units must be >= 0; got {max_units}")
+    if retry_transient < 0 or retry_transient > MAX_TRANSIENT_RETRIES:
+        raise RecoveryPolicyError(
+            f"--retry-transient must be between 0 and {MAX_TRANSIENT_RETRIES}; got {retry_transient}"
+        )
+
+
+def parse_balance(text: str) -> float | None:
+    """The last number on a line that mentions the balance. ``None`` when it is absent."""
+    import re
+
+    for line in text.splitlines():
+        if "balance" not in line.lower():
+            continue
+        numbers = re.findall(r"\d+\.\d+|\d+", line)
+        if numbers:
+            return float(numbers[-1])
+    return None
+
+
+def spend_exceeded(start: float | None, now: float | None, max_units: float) -> bool:
+    """True once the balance has fallen by more than ``max_units``."""
+    if max_units <= 0 or start is None or now is None:
+        return False
+    return (start - now) > max_units
+
+
+def runtime_exceeded(elapsed: float, max_runtime_seconds: float) -> bool:
+    """True once the training process has run longer than its own limit."""
+    return max_runtime_seconds > 0 and elapsed > max_runtime_seconds
+
+
+def persist_failure_log(text: str, dest: Path) -> Path:
+    """Write the polled training log on the machine that owns the guard, not the VM disk."""
+    target = Path(dest)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, encoding="utf-8")
+    return target
+
+
+def guard_log_remote(model: str, run_name: str) -> str:
+    """Drive path for a guard log. The VM disk is deleted when the session stops."""
+    return f"gdrive:lungscope/runs/{model}/{run_name}/guard.log"
+
+
+def training_kill_source(pid_file: str) -> str:
+    """Python that signals the training process group and does not stop the VM."""
+    return (
+        "import os, signal\n"
+        "from pathlib import Path\n"
+        f"pid_path = Path({pid_file!r})\n"
+        "if not pid_path.is_file():\n"
+        "    print('no training pid', flush=True)\n"
+        "    raise SystemExit(0)\n"
+        "pid = int(pid_path.read_text(encoding='utf-8').strip())\n"
+        "os.killpg(pid, signal.SIGTERM)\n"
+        "print(f'training pid {pid} SIGTERM', flush=True)\n"
+    )
+
+
+def _signal_remote_training(state_file: Path, session_name: str, pid_file: str) -> None:
+    """Stop the training process. The caller stops the VM later, on its own."""
+    fd, name = tempfile.mkstemp(prefix="colab_kill_", suffix=".py")
+    os.close(fd)
+    path = Path(name)
+    try:
+        path.write_text(training_kill_source(pid_file), encoding="utf-8")
+        _exec_python_file(state_file, session_name, path, timeout_sec=60)
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def _copy_log_remote(remote: str, text: str, local: Path | None = None) -> None:
+    """Best-effort copy of the already-polled log. A failed copy is not a training retry."""
+    temporary = None
+    path = local if local is not None and local.is_file() else None
+    if path is None:
+        fd, temporary = tempfile.mkstemp(prefix="guard_log_", suffix=".log")
+        os.close(fd)
+        path = Path(temporary)
+        path.write_text(text, encoding="utf-8")
+    try:
+        proc = subprocess.run(
+            ["rclone", "copyto", str(path), remote, "--retries", "1", "--tpslimit", "2"],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            print(f"[colab_guard] log copy failed with code {proc.returncode}", file=sys.stderr)
+    finally:
+        if temporary is not None:
+            Path(temporary).unlink(missing_ok=True)
+
+
+def run_remote_shell(
+    state_file: Path,
+    session_name: str,
+    shell_command: str,
+    poll_sec: float = 15.0,
+    *,
+    max_runtime_seconds: float = 0.0,
+    max_units: float = 0.0,
+    start_balance: float | None = None,
+    log_sink: list | None = None,
+) -> int:
     """Launch `shell_command` detached in the VM and poll logs in short ticks.
+
+    The training process is the child started here. Returning from this function does
+    not stop the VM; ``_with_stop`` does that. ``max_runtime_seconds`` and ``max_units``
+    kill that child only. A zero limit leaves the child until it exits.
 
     A single long `colab exec` WebSocket drops after ~55 minutes because Colab's
     runtime proxy token (`tokenExpiresInSeconds=3600`) is only refreshed when a
@@ -445,6 +631,8 @@ print("__COLAB_GUARD_EXIT__=0", flush=True)
 
     offset = 0
     consecutive_errors = 0
+    started = time.monotonic()
+    last_spend = 0.0
     fd_p, poll_py = tempfile.mkstemp(prefix="colab_poll_", suffix=".py")
     os.close(fd_p)
     poll_path = Path(poll_py)
@@ -511,12 +699,45 @@ print("__POLL_JSON__=" + json.dumps(payload), flush=True)
 
                 raw_bytes = _b64.b64decode(parsed["b64"])
             if raw_bytes:
-                sys.stdout.write(raw_bytes.decode("utf-8", errors="replace"))
+                decoded = raw_bytes.decode("utf-8", errors="replace")
+                sys.stdout.write(decoded)
                 sys.stdout.flush()
+                if log_sink is not None:
+                    log_sink.append(decoded)
             offset = int(parsed["offset"])
 
             if parsed["rc"] is not None:
                 return int(parsed["rc"])
+
+            elapsed = time.monotonic() - started
+            if runtime_exceeded(elapsed, max_runtime_seconds):
+                print(
+                    f"[colab_guard] training runtime {elapsed:.0f}s exceeded {max_runtime_seconds:.0f}s; "
+                    "stopping the training process",
+                    file=sys.stderr,
+                )
+                try:
+                    _signal_remote_training(state_file, session_name, pid_file)
+                except Exception as exc:
+                    print(f"[colab_guard] training kill failed: {exc}", file=sys.stderr)
+                if log_sink is not None:
+                    log_sink.append(f"\n[colab_guard] training runtime exceeded {max_runtime_seconds:.0f}s\n")
+                return 124
+            if max_units > 0 and (time.monotonic() - last_spend) >= 60:
+                last_spend = time.monotonic()
+                current = parse_balance(usage_text())
+                if spend_exceeded(start_balance, current, max_units):
+                    print(
+                        "[colab_guard] spend limit exceeded; stopping the training process",
+                        file=sys.stderr,
+                    )
+                    try:
+                        _signal_remote_training(state_file, session_name, pid_file)
+                    except Exception as exc:
+                        print(f"[colab_guard] training kill failed: {exc}", file=sys.stderr)
+                    if log_sink is not None:
+                        log_sink.append("\n[colab_guard] spend limit exceeded\n")
+                    return 76
 
             # If chunk hit 512 KB cap, drain immediately without sleeping
             if len(raw_bytes) < 512 * 1024:
@@ -574,7 +795,33 @@ def main(argv: list[str] | None = None) -> int:
     p_exec.add_argument("--session", default=None, help="explicit session name")
     p_exec.add_argument("--no-sync", action="store_true", help="skip repo tarball upload")
     p_exec.add_argument("--no-rclone", action="store_true", help="skip rclone.conf upload")
-    p_exec.add_argument("--keep", action="store_true", help="do not stop session on exit (debug only)")
+    p_exec.add_argument("--keep", action="store_true", help="refused; it would leave the VM billing")
+    p_exec.add_argument(
+        "--grace-seconds",
+        type=float,
+        default=0.0,
+        help="pause after the training process exits, then stop the VM (max 900)",
+    )
+    p_exec.add_argument(
+        "--max-runtime-seconds",
+        type=float,
+        default=0.0,
+        help="kill the training process after this many seconds; 0 means no extra cap",
+    )
+    p_exec.add_argument(
+        "--max-units",
+        type=float,
+        default=0.0,
+        help="kill the training process after the balance falls by more than this; 0 means no cap",
+    )
+    p_exec.add_argument(
+        "--retry-transient",
+        type=int,
+        default=0,
+        help="retries for a 403 or a dropped connection only; code errors are never retried",
+    )
+    p_exec.add_argument("--log-local", default=None, help="write the polled training log here before the VM stops")
+    p_exec.add_argument("--log-remote", default=None, help="copy that log to this rclone destination")
 
     p_gate = sub.add_parser("gate", help="allocate -> sync -> run colab_gate.sh NN -> always stop")
     p_gate.add_argument("step", help="step number, e.g. 06")
@@ -603,6 +850,13 @@ def main(argv: list[str] | None = None) -> int:
             return stop_all_assignments()
 
         if args.command == "exec":
+            validate_recovery_policy(
+                keep=args.keep,
+                grace_seconds=args.grace_seconds,
+                max_runtime_seconds=args.max_runtime_seconds,
+                max_units=args.max_units,
+                retry_transient=args.retry_transient,
+            )
             name = args.session or _default_name("ls-exec")
 
             def body(sf: Path, sname: str) -> int:
@@ -612,9 +866,50 @@ def main(argv: list[str] | None = None) -> int:
                     sync_repo=not args.no_sync,
                     upload_rclone=not args.no_rclone,
                 )
-                return run_remote_shell(sf, sname, args.shell_command)
+                start_balance = parse_balance(usage_text()) if args.max_units else None
+                attempt = 0
+                while True:
+                    sink: list[str] = []
+                    rc = run_remote_shell(
+                        sf,
+                        sname,
+                        args.shell_command,
+                        max_runtime_seconds=args.max_runtime_seconds,
+                        max_units=args.max_units,
+                        start_balance=start_balance,
+                        log_sink=sink,
+                    )
+                    text = "".join(sink)
+                    local_log = Path(args.log_local) if args.log_local else None
+                    if local_log is not None:
+                        persist_failure_log(text, local_log)
+                    if args.log_remote and text:
+                        _copy_log_remote(args.log_remote, text, local_log)
+                    if rc == 0:
+                        return 0
+                    if rc == 124:
+                        kind = "runtime"
+                    elif rc == 76:
+                        kind = "spend"
+                    else:
+                        kind = classify_remote_failure(text)
+                    print(f"[colab_guard] training exit {rc} class={kind}", file=sys.stderr)
+                    if decide_after_failure(kind, attempt, args.retry_transient) == "retry":
+                        attempt += 1
+                        print(
+                            f"[colab_guard] retry {attempt} after a transient infrastructure failure",
+                            file=sys.stderr,
+                        )
+                        continue
+                    if args.grace_seconds:
+                        print(
+                            f"[colab_guard] training process has exited; VM stops after {args.grace_seconds:.0f}s",
+                            file=sys.stderr,
+                        )
+                        time.sleep(args.grace_seconds)
+                    return rc
 
-            return _with_stop(name, args.gpu, args.high_mem, args.keep, body)
+            return _with_stop(name, args.gpu, args.high_mem, False, body)
 
         if args.command == "gate":
             name = _default_name(f"ls-gate{int(args.step):02d}")

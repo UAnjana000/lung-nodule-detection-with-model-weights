@@ -1,0 +1,185 @@
+"""Dice, IoU, HD95, and the measurements those masks produce.
+
+Diameter and volume go through :func:`lungscope.measure.geometry.measure_nodule` on the
+crop's own ``Roi``, so a spacing bug cannot hide inside this module.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import torch
+import yaml
+from scipy.ndimage import binary_erosion, distance_transform_edt
+
+from lungscope.io.geometry import Roi
+from lungscope.measure.geometry import measure_nodule
+
+
+def window_unit(image: np.ndarray, lo: float, hi: float) -> np.ndarray:
+    """Clip HU to ``[lo, hi]`` and scale to ``0..1``."""
+    clipped = np.clip(np.asarray(image, dtype=np.float32), lo, hi)
+    return (clipped - lo) / max(hi - lo, 1e-6)
+
+
+def center_crop(array: np.ndarray, size: int) -> np.ndarray:
+    """A centred cube. Arrays already at ``size`` are returned unchanged."""
+    array = np.asarray(array)
+    if array.shape[0] == size and array.shape[1] == size and array.shape[2] == size:
+        return array
+    start = [(int(axis) - size) // 2 for axis in array.shape]
+    slices = tuple(slice(begin, begin + size) for begin in start)
+    return array[slices]
+
+
+def crop_with_jitter(image: np.ndarray, mask: np.ndarray, out: int, jitter_mm: float, spacing_mm: float, rng) -> tuple[np.ndarray, np.ndarray]:
+    """Crop ``out``³ from a larger cube, shifting the centre by up to ``jitter_mm``.
+
+    The shift stays inside the cube: an 8 mm jitter in a 128³ cube still leaves a 96³ crop.
+    """
+    image = np.asarray(image)
+    mask = np.asarray(mask)
+    half = out // 2
+    limit = int(round(jitter_mm / spacing_mm))
+    centre = np.array([axis // 2 for axis in image.shape], dtype=int)
+    if limit:
+        centre = centre + rng.integers(-limit, limit + 1, size=3)
+    low = half
+    high = np.array(image.shape) - half
+    centre = np.clip(centre, low, high - 1)
+    slices = tuple(slice(int(c) - half, int(c) + half) for c in centre)
+    return image[slices], mask[slices]
+
+
+def _surface(mask: np.ndarray) -> np.ndarray:
+    mask = np.asarray(mask, dtype=bool)
+    if mask.sum() == 0:
+        return mask
+    eroded = binary_erosion(mask, iterations=1, border_value=0)
+    surface = mask & ~eroded
+    return surface if surface.any() else mask
+
+
+def hd95_mm(pred: np.ndarray, gt: np.ndarray, spacing_xyz) -> float:
+    """95th percentile symmetric surface distance, in millimetres."""
+    pred = np.asarray(pred, dtype=bool)
+    gt = np.asarray(gt, dtype=bool)
+    spacing_zyx = np.asarray(spacing_xyz, dtype=np.float64)[::-1]
+    if pred.sum() == 0 and gt.sum() == 0:
+        return 0.0
+    if pred.sum() == 0 or gt.sum() == 0:
+        shape = np.asarray(pred.shape, dtype=np.float64)
+        return float(np.linalg.norm((shape - 1.0) * spacing_zyx))
+    pred_s = _surface(pred)
+    gt_s = _surface(gt)
+    to_gt = distance_transform_edt(~gt_s, sampling=spacing_zyx)
+    to_pred = distance_transform_edt(~pred_s, sampling=spacing_zyx)
+    distances = np.concatenate([to_gt[pred_s], to_pred[gt_s]])
+    return float(np.percentile(distances, 95))
+
+
+def pair_metrics(pred: np.ndarray, gt: np.ndarray, spacing_xyz, origin_xyz=(0.0, 0.0, 0.0)) -> dict:
+    """One crop: overlap, surface distance, and the measurement errors."""
+    pred_b = np.asarray(pred).astype(bool)
+    gt_b = np.asarray(gt).astype(bool)
+    intersection = int((pred_b & gt_b).sum())
+    pred_n = int(pred_b.sum())
+    gt_n = int(gt_b.sum())
+    union = int((pred_b | gt_b).sum())
+    dice = 1.0 if pred_n + gt_n == 0 else (2.0 * intersection) / (pred_n + gt_n)
+    iou = 1.0 if union == 0 else intersection / union
+    roi = Roi(
+        array=np.zeros(gt_b.shape, dtype=np.int16),
+        spacing_xyz=tuple(float(v) for v in spacing_xyz),
+        origin_xyz=tuple(float(v) for v in origin_xyz),
+        direction=np.eye(3),
+        center_zyx=tuple(float(v) for v in (np.asarray(gt_b.shape) - 1.0) / 2.0),
+    )
+    pred_m = measure_nodule(pred_b, roi)
+    gt_m = measure_nodule(gt_b, roi)
+    pred_d = 0.0 if pred_m is None else float(pred_m["diameter_mean_mm"])
+    gt_d = 0.0 if gt_m is None else float(gt_m["diameter_mean_mm"])
+    pred_v = 0.0 if pred_m is None else float(pred_m["volume_mm3"])
+    gt_v = 0.0 if gt_m is None else float(gt_m["volume_mm3"])
+    volume_rel = 0.0 if gt_v <= 0 else abs(pred_v - gt_v) / gt_v * 100.0
+    return {
+        "dice": float(dice),
+        "iou": float(iou),
+        "hd95_mm": hd95_mm(pred_b, gt_b, spacing_xyz),
+        "diameter_abs_mm": abs(pred_d - gt_d),
+        "volume_rel_pct": float(volume_rel),
+    }
+
+
+def _mean(rows: list[dict], key: str) -> float:
+    return float(np.mean([row[key] for row in rows])) if rows else 0.0
+
+
+def evaluate_segmenter(model, split: str, *, cases: list[dict] | None = None, input_size: int = 96) -> dict:
+    """Score ``model`` on one split.
+
+    Each case is ``image`` (HU, ZYX), ``mask``, ``spacing_xyz`` and optional ``origin_xyz``.
+    When ``cases`` is omitted the nodule cache for ``split`` is read.
+    """
+    rows = list(cases) if cases is not None else list(iter_segmenter_cases(split))
+    if not rows:
+        raise RuntimeError(f"no segmenter cases for split {split!r}")
+    model.eval()
+    scored = []
+    window = (-1000.0, 400.0)
+    with torch.no_grad():
+        for case in rows:
+            image = center_crop(case["image"], input_size)
+            mask = center_crop(case["mask"], input_size)
+            scaled = window_unit(image, *window)
+            tensor = torch.as_tensor(scaled, dtype=torch.float32)[None, None]
+            logits = model(tensor)
+            pred = torch.sigmoid(logits)[0, 0].cpu().numpy() >= 0.5
+            scored.append(
+                pair_metrics(
+                    pred,
+                    mask,
+                    case.get("spacing_xyz", (1.0, 1.0, 1.0)),
+                    case.get("origin_xyz", (0.0, 0.0, 0.0)),
+                )
+            )
+    return {
+        "n": len(scored),
+        "dice": _mean(scored, "dice"),
+        "iou": _mean(scored, "iou"),
+        "hd95_mm": _mean(scored, "hd95_mm"),
+        "diameter_mae_mm": _mean(scored, "diameter_abs_mm"),
+        "volume_rel_pct": _mean(scored, "volume_rel_pct"),
+    }
+
+
+def iter_segmenter_cases(split: str):
+    """Yield nodule-cache crops for ``split``. Training and validation only."""
+    if split not in {"train", "val"}:
+        raise ValueError("segmenter evaluation does not read the test split")
+    from lungscope.data.splits import load_split
+    from lungscope.preprocess.pipeline import load_nodule_cache, load_nodules
+
+    patients = set(load_split(split)["patient_id"].astype(str))
+    table = load_nodules()
+    chosen = table[table["patient_id"].astype(str).isin(patients)]
+    for row in chosen.itertuples():
+        try:
+            payload = load_nodule_cache(str(row.nodule_uid))
+        except FileNotFoundError:
+            continue
+        yield {
+            "nodule_uid": str(row.nodule_uid),
+            "image": np.asarray(payload["image"]),
+            "mask": np.asarray(payload["mask"]),
+            "spacing_xyz": tuple(float(v) for v in np.asarray(payload["spacing_xyz"]).reshape(-1)[:3]),
+            "origin_xyz": tuple(float(v) for v in np.asarray(payload.get("origin_xyz", (0.0, 0.0, 0.0))).reshape(-1)[:3]),
+        }
+
+
+def load_segmenter_config(path: Path | None = None) -> dict:
+    from lungscope.settings import get_settings
+
+    target = path or (get_settings().repo_root / "configs" / "segmenter.yaml")
+    return yaml.safe_load(Path(target).read_text(encoding="utf-8"))

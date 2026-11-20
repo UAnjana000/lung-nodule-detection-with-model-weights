@@ -75,7 +75,12 @@ def _run(command: list[str], timeout: int = 300, check: bool = True) -> tuple[in
 
     With ``check=True`` a non-zero exit raises :class:`JlError`. The remote commands pass
     ``check=False``, because their output is the diagnosis and a raised exception hides it.
+    ``jl`` is refused before a process starts. Google Colab is the only remote compute.
     """
+    if command and command[0] == "jl":
+        raise JlError(
+            "JarvisLabs is retired. jl was not executed. Use python scripts/colab_guard.py."
+        )
     try:
         done = subprocess.run(  # noqa: S603 - fixed argv, no shell
             command,
