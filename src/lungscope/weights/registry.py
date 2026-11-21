@@ -65,6 +65,23 @@ def load_weights(model_name: str, version: str = "active"):
     model = _call_builder(str(architecture["builder"]), dict(architecture.get("arch_args") or {}))
     blob = torch.load(pt_path, map_location="cpu", weights_only=False)
     state = blob["state_dict"] if isinstance(blob, dict) and "state_dict" in blob else blob
-    model.load_state_dict(state)
+    _load_state(model, state)
     model.eval()
     return model, dict(entry["preprocessing"])
+
+
+def _load_state(model, state: dict) -> None:
+    """Load a state dict into ``model`` or, for the detector, into ``model.network``.
+
+    Checkpoints saved from training hold the RetinaNet weights without a ``network.``
+    prefix. The detector wrapper's own keys start with that prefix.
+    """
+    own = model.state_dict()
+    if set(state).issubset(own):
+        model.load_state_dict(state)
+        return
+    network = getattr(model, "network", None)
+    if network is not None and set(state).issubset(network.state_dict()):
+        network.load_state_dict(state)
+        return
+    model.load_state_dict(state)

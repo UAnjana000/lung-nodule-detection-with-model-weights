@@ -221,7 +221,30 @@ def test_guard_retries_only_transient_failures_and_refuses_keep() -> None:
     assert guard.main(["exec", "true", "--keep"]) == 1
 
 
-def test_phantom_match_keeps_the_six_millimetre_miss() -> None:
+def test_recorded_phantom_errors_are_not_one_translation() -> None:
+    """A single missed offset would move every sphere by the same distance.
+
+    The recorded distances are 2.72 mm, 4.88 mm and 2.65 mm. They are not equal,
+    so the 12 mm miss is not a global coordinate translation. Reading a 12 mm
+    box as centre-size instead of two corners moves the centre by about a quarter
+    of the diameter, which is also larger than the 1.88 mm by which 4.88 exceeds 3.
+    """
+    recorded = (2.72, 4.88, 2.65)
+    assert max(recorded) - min(recorded) > 1.0
+    diameter_mm = 12.0
+    spacing = 0.703125
+    width_vox = diameter_mm / spacing
+    # (cx, cy, cz, w, h, d) mistaken for (x1, y1, z1, x2, y2, z2):
+    # computed centre x = (cx + w) / 2, error = (w - cx) / 2. With the centre at
+    # the box middle of a width-sized box the error is width/4.
+    mistaken_mm = (width_vox / 4.0) * spacing
+    assert mistaken_mm == pytest.approx(diameter_mm / 4.0)
+    assert mistaken_mm > 1.88
+    lps = np.array([12.0, -4.0, 7.0])
+    ras = np.array([-12.0, 4.0, 7.0])
+    from lungscope.eval.froc import ras_point_to_lps
+
+    assert ras_point_to_lps(ras).tolist() == pytest.approx(lps.tolist())
     from lungscope.train.detector import match_phantom_spheres
 
     truths = [
@@ -242,7 +265,7 @@ def test_phantom_match_keeps_the_six_millimetre_miss() -> None:
     assert step.main([]) == 2
 
 
-def _write_scan(directory: Path, uid: str, boxes: list[dict]) -> None:
+def _write_scan(directory: Path, uid: str, boxes: list[dict], *, split: str = "train") -> None:
     import nibabel as nib
 
     array = np.zeros((48, 48, 48), dtype=np.int16)
@@ -251,12 +274,55 @@ def _write_scan(directory: Path, uid: str, boxes: list[dict]) -> None:
     nib.save(nib.Nifti1Image(array, affine), directory / f"{uid}.nii.gz")
     meta = {
         "series_uid": uid,
-        "split": "train",
+        "split": split,
         "window": [-1024.0, 300.0],
         "box_mode": "cccwhd",
         "boxes": boxes,
     }
     (directory / f"{uid}.boxes.json").write_text(json.dumps(meta), encoding="utf-8")
+
+
+def test_training_iterator_keeps_only_the_train_split(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Val and test series are present on disk and are not training steps."""
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    box = {"box": [24, 24, 24, 12, 12, 8], "n_readers": 3, "label": 1}
+    _write_scan(cache, "train-scan", [box], split="train")
+    _write_scan(cache, "val-scan", [box], split="val")
+    _write_scan(cache, "test-scan", [box], split="test")
+    _write_scan(cache, "blank-scan", [box])
+    (cache / "blank-scan.boxes.json").write_text(
+        json.dumps({"series_uid": "blank-scan", "boxes": [box]}),
+        encoding="utf-8",
+    )
+    from lungscope.train.detector import iter_detector_series
+
+    yielded = list(iter_detector_series(cache))
+    assert [row["series_uid"] for row in yielded] == ["train-scan"]
+    assert yielded[0]["split"] == "train"
+    monkeypatch.setenv("LUNGSCOPE_RUNS_DIR", str(tmp_path / "runs"))
+    monkeypatch.delenv("RCLONE_CONFIG", raising=False)
+    from lungscope.settings import reload_settings
+
+    reload_settings()
+    try:
+        trained = train(
+            {
+                "arch_args": TINY,
+                "patch_size": [32, 32, 32],
+                "lr": 1e-3,
+                "weight_decay": 0.0,
+                "epochs": 1,
+                "run_name": "split-filter",
+            },
+            cache_dir=cache,
+            max_steps=5,
+        )
+    finally:
+        monkeypatch.delenv("LUNGSCOPE_RUNS_DIR", raising=False)
+        reload_settings()
+    assert trained["steps"] == 1
+    assert trained["scale"] == "reduced"
 
 
 def test_reduced_overfit_train_and_inference_run_the_production_prep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

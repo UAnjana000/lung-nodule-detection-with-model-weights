@@ -91,7 +91,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--full", action="store_true", help="restore all 43 detector shards")
     parser.add_argument("--shards", default="", help="comma-separated shard indexes, for example 0")
     parser.add_argument("--overfit", action="store_true", help="run the overfit after the restore")
-    parser.add_argument("--from-bundle", action="store_true", help="strict-load the published bundle before the overfit")
+    parser.add_argument("--benchmark", action="store_true", help="time load, train steps, and one val forward, then stop")
+    parser.add_argument("--benchmark-steps", type=int, default=4)
     parser.add_argument(
         "--steps",
         type=int,
@@ -120,6 +121,29 @@ def main(argv: list[str] | None = None) -> int:
     print("== [Step 09 1/3] Restoring detector cache, one shard at a time ==", flush=True)
     det_dir = config.cache_dir("detector")
     restore_detector_sequential(det_dir, only_shards=None if args.full else only_shards)
+    if args.benchmark:
+        print("== [Step 09 bench] one shard, separated timings ==", flush=True)
+        subprocess.run(
+            [sys.executable, str(settings.repo_root / "scripts" / "download_bundle.py")],
+            cwd=str(settings.repo_root),
+            check=False,
+        )
+        weights = settings.bundles_dir / "lung_nodule_ct_detection" / "models" / "model.pt"
+        from lungscope.train.detector import benchmark_cached_subset
+
+        result = benchmark_cached_subset(
+            det_dir,
+            load_yaml(settings.repo_root / "configs" / "detector.yaml"),
+            n_steps=int(args.benchmark_steps),
+            weights_path=weights if weights.is_file() else None,
+        )
+        print("STEP09_BENCH " + json.dumps(result), flush=True)
+        out = Path("/tmp/step09_bench.json")
+        out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        from colab_stage_c import _rclone
+
+        _rclone("copy", str(out), "gdrive:lungscope/runs/detector/", check=False)
+        return 0
     if not args.overfit:
         print("STEP09_OVERFIT_SKIPPED restore finished; overfit was not requested", flush=True)
         return 0

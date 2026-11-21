@@ -81,20 +81,21 @@ def _tiny_steps(steps: int) -> list[float]:
     return losses
 
 
-def iter_detector_series(cache_dir: Path):
-    """Yield windowed RAS volumes and their positive boxes. Skips the test split.
+def iter_detector_series(cache_dir: Path, *, split: str = "train"):
+    """Yield windowed RAS volumes for one split.
 
+    The default is ``train``. Validation and test series are not training steps.
+    A missing ``split`` field is not treated as training data.
     ``image`` is 3D ``(X, Y, Z)`` in the stored NIfTI axis order. ``boxes_cccwhd`` is the
-    bundle centre/size form in that same voxel grid. ``boxes`` is the corner form the
-    detector consumes, still in full-volume voxels. Nodules marked by fewer than 3 readers
-    are not targets. The annotation field ``label`` is 1 for every nodule; the detector's
-    single foreground class index is 0, so this iterator does not pass ``label`` through.
+    bundle centre/size form in that same voxel grid. Nodules marked by fewer than 3
+    readers are not targets. The annotation field ``label`` is 1 for every nodule; the
+    detector's single foreground class index is 0, so this iterator does not pass it through.
     """
     import nibabel as nib
 
     for boxes_path in sorted(cache_dir.glob("*.boxes.json")):
         meta = json.loads(boxes_path.read_text(encoding="utf-8"))
-        if str(meta.get("split")) == "test":
+        if str(meta.get("split")) != str(split):
             continue
         image_path = boxes_path.with_name(boxes_path.name.replace(".boxes.json", ".nii.gz"))
         if not image_path.is_file():
@@ -116,6 +117,7 @@ def iter_detector_series(cache_dir: Path):
             continue
         yield {
             "series_uid": meta["series_uid"],
+            "split": str(split),
             "image": scaled,
             "boxes": corners,
             "boxes_cccwhd": boxes_cccwhd,
@@ -540,10 +542,20 @@ def overfit_two_scans(
     return report
 
 
-def train(cfg: dict, *, resume: bool = False, tiny: bool = False, cache_dir: Path | None = None, max_steps: int | None = None) -> dict:
+def train(
+    cfg: dict,
+    *,
+    resume: bool = False,
+    tiny: bool = False,
+    cache_dir: Path | None = None,
+    max_steps: int | None = None,
+    weights_path: Path | None = None,
+) -> dict:
     if tiny:
         losses = _tiny_steps(int(cfg.get("tiny_steps", 2)))
         return {"losses": losses, "scale": "reduced"}
+
+    from lungscope.models.detector import load_detector_checkpoint
 
     patch_size = tuple(int(v) for v in cfg.get("patch_size", (192, 192, 80)))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -556,10 +568,19 @@ def train(cfg: dict, *, resume: bool = False, tiny: bool = False, cache_dir: Pat
     )
     run_name = str(cfg.get("run_name", "detector"))
     directory = run_dir(run_name)
+    start_epoch = 0
+    step = 0
+    resumed = False
     if resume:
         restore_run("detector", run_name, directory)
         if (directory / "last.pt").is_file():
-            load_verified_checkpoint(directory / "last.pt", model.network, opt)
+            blob = load_verified_checkpoint(directory / "last.pt", model.network, opt)
+            start_epoch = int((blob.get("metrics") or {}).get("epoch", -1)) + 1
+            step = int(blob.get("step") or 0)
+            resumed = True
+    if weights_path is not None and not resumed:
+        load_detector_checkpoint(model, torch.load(weights_path, map_location="cpu", weights_only=False))
+        model.to(device)
     if cache_dir is not None:
         source = Path(cache_dir)
     else:
@@ -567,16 +588,18 @@ def train(cfg: dict, *, resume: bool = False, tiny: bool = False, cache_dir: Pat
 
         source = get_config().cache_dir("detector")
     limit = int(max_steps) if max_steps is not None else int(cfg.get("max_steps") or 0)
+    epochs = int(cfg.get("epochs", 1))
+    epoch = start_epoch - 1
     model.train()
     last = None
     last_cls = None
     last_reg = None
     image_shape = None
-    step = 0
     saw_series = False
     stop = False
-    for epoch in range(int(cfg.get("epochs", 1))):
-        for sample in iter_detector_series(source):
+    for epoch in range(start_epoch, epochs):
+        epoch_steps = 0
+        for sample in iter_detector_series(source, split="train"):
             saw_series = True
             stats = run_training_step(
                 model,
@@ -589,10 +612,16 @@ def train(cfg: dict, *, resume: bool = False, tiny: bool = False, cache_dir: Pat
             if stats["skipped"]:
                 continue
             step += 1
+            epoch_steps += 1
             last = stats["loss"]
             last_cls = stats["classification"]
             last_reg = stats["box_regression"]
             image_shape = stats["image_shape"]
+            if epoch_steps == 1 or epoch_steps % 25 == 0:
+                print(
+                    f"  epoch {epoch + 1}/{epochs} step {epoch_steps} loss={last:.4f}",
+                    flush=True,
+                )
             if limit and step >= limit:
                 stop = True
                 break
@@ -602,6 +631,7 @@ def train(cfg: dict, *, resume: bool = False, tiny: bool = False, cache_dir: Pat
             "box_regression": last_reg,
             "epoch": epoch,
             "step": step,
+            "epoch_steps": epoch_steps,
         }
         if last is not None and not np.isfinite(last):
             raise RuntimeError(f"non-finite detector loss at epoch {epoch}: {last}")
@@ -609,16 +639,210 @@ def train(cfg: dict, *, resume: bool = False, tiny: bool = False, cache_dir: Pat
         save_checkpoint(directory / "best.pt", model.network, None, step, metrics)
         write_metrics(directory, metrics)
         sync_epoch("detector", run_name, directory)
+        print(f"EPOCH_DONE {epoch + 1}/{epochs} loss={last} steps={epoch_steps}", flush=True)
         if stop:
             break
-    if not saw_series:
-        raise RuntimeError("detector training found no cached series")
+    if not saw_series and start_epoch < epochs:
+        raise RuntimeError("detector training found no cached training series")
     return {
         "steps": step,
+        "epochs_completed": epoch + 1 if epochs else 0,
         "loss": last,
         "classification": last_cls,
         "box_regression": last_reg,
         "image_shape": image_shape,
+        "scale": "production" if _is_production_scale(cfg, patch_size) else "reduced",
+    }
+
+
+def _prediction_centres(detections, affine, series_uid: str) -> list[dict]:
+    """MONAI boxes are ``(x1, y1, z1, x2, y2, z2)`` in the image voxel grid."""
+    if not detections:
+        return []
+    found = detections[0]
+    boxes = found["boxes"].detach().cpu().numpy()
+    scores = found.get("labels_scores", found.get("label_scores"))
+    if torch.is_tensor(scores):
+        scores = scores.detach().cpu().numpy()
+    else:
+        scores = np.ones(len(boxes), dtype=np.float64)
+    rows = []
+    for box, score in zip(boxes, scores):
+        centre = (np.asarray(box[:3], dtype=np.float64) + np.asarray(box[3:6], dtype=np.float64)) / 2.0
+        lps = ras_point_to_lps(voxel_xyz_to_ras_mm(centre, affine))
+        rows.append(
+            {
+                "series_uid": series_uid,
+                "score": float(score),
+                "center_xyz": [float(v) for v in lps],
+            }
+        )
+    return rows
+
+
+def evaluate_split(cache_dir: Path, cfg: dict, weights_path: Path, *, split: str = "val") -> dict:
+    """FROC for one split. Truths are nodules with at least 3 readers; 1–2 readers are ignores."""
+    import nibabel as nib
+
+    from lungscope.eval.froc import compute_froc
+    from lungscope.models.detector import load_detector_checkpoint
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = build_detector(cfg.get("arch_args")).to(device)
+    load_detector_checkpoint(model, torch.load(weights_path, map_location="cpu", weights_only=False))
+    model.to(device)
+    model.eval()
+    predictions: list[dict] = []
+    truths: list[dict] = []
+    ignores: list[dict] = []
+    n_scans = 0
+    for path in sorted(Path(cache_dir).glob("*.boxes.json")):
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        if str(meta.get("split")) != split:
+            continue
+        image_path = path.with_name(path.name.replace(".boxes.json", ".nii.gz"))
+        if not image_path.is_file():
+            continue
+        n_scans += 1
+        uid = str(meta["series_uid"])
+        for box in meta.get("boxes", []):
+            if "center_xyz_mm_ras" not in box or "diameter_mm" not in box:
+                continue
+            item = {
+                "series_uid": uid,
+                "center_xyz": [float(v) for v in ras_point_to_lps(box["center_xyz_mm_ras"])],
+                "diameter_mm": float(box["diameter_mm"]),
+            }
+            readers = int(box.get("n_readers", 0))
+            if readers >= 3:
+                truths.append(item)
+            elif readers >= 1:
+                ignores.append(item)
+        image = nib.load(str(image_path))
+        lo, hi = meta.get("window", cfg.get("window", [-1024.0, 300.0]))
+        scaled = _window_unit(np.asarray(image.dataobj), float(lo), float(hi))
+        tensor = prepare_detector_image(scaled, device=device)
+        with torch.no_grad():
+            detections = model(tensor, use_inferer=True)
+        predictions.extend(_prediction_centres(detections, np.asarray(image.affine), uid))
+        if n_scans == 1 or n_scans % 10 == 0:
+            print(f"  {split} {n_scans} scans, predictions={len(predictions)}", flush=True)
+    scored = compute_froc(predictions, truths, ignores, scan_count=n_scans)
+    scored["split"] = split
+    scored["weights"] = str(weights_path)
+    at_one = scored["sensitivity_at"].get(1.0, scored["sensitivity"][3])
+    scored["sensitivity_at_1_fp"] = at_one
+    print(f"FROC {split} at 1 FP/scan = {at_one:.4f} scans={n_scans} truths={scored['n_truths']}", flush=True)
+    return scored
+
+
+def benchmark_cached_subset(
+    cache_dir: Path,
+    cfg: dict,
+    *,
+    n_train: int = 2,
+    n_steps: int = 4,
+    weights_path: Path | None = None,
+) -> dict:
+    """Time volume loading, training steps, and one validation forward separately.
+
+    Training steps use only ``split == "train"``. The forward uses the first
+    validation series and the bundle sliding window. This does not train for an epoch.
+    """
+    import time
+
+    import nibabel as nib
+
+    from lungscope.models.detector import load_detector_checkpoint
+
+    def _positive(meta: dict) -> list:
+        return [box for box in meta.get("boxes", []) if int(box.get("n_readers", 0)) >= 3]
+
+    train_rows = []
+    val_rows = []
+    for path in sorted(cache_dir.glob("*.boxes.json")):
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        positives = _positive(meta)
+        image_path = path.with_name(path.name.replace(".boxes.json", ".nii.gz"))
+        if not positives or not image_path.is_file():
+            continue
+        kind = str(meta.get("split"))
+        if kind == "train" and len(train_rows) < n_train:
+            train_rows.append((image_path, meta, positives))
+        elif kind == "val" and len(val_rows) < 1:
+            val_rows.append((image_path, meta, positives))
+    if len(train_rows) < 1 or len(val_rows) < 1:
+        raise RuntimeError(
+            f"benchmark needs a train series and a val series; found {len(train_rows)} and {len(val_rows)}"
+        )
+
+    def _read(image_path: Path, meta: dict) -> tuple[float, np.ndarray]:
+        lo, hi = meta.get("window", [-1024.0, 300.0])
+        started = time.perf_counter()
+        array = np.asarray(nib.load(str(image_path)).dataobj)
+        scaled = _window_unit(array, float(lo), float(hi))
+        return time.perf_counter() - started, scaled
+
+    load_seconds = []
+    samples = []
+    for image_path, meta, positives in train_rows:
+        elapsed, scaled = _read(image_path, meta)
+        load_seconds.append(elapsed)
+        samples.append((scaled, [box["box"] for box in positives], meta.get("series_uid")))
+        print(f"BENCH_LOAD split=train seconds={elapsed:.3f} series={meta.get('series_uid')}", flush=True)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    patch_size = tuple(int(v) for v in cfg.get("patch_size", (192, 192, 80)))
+    model = build_detector(cfg.get("arch_args")).to(device)
+    if weights_path is not None:
+        load_detector_checkpoint(model, torch.load(weights_path, map_location="cpu", weights_only=False))
+        model.to(device)
+    opt = torch.optim.SGD(model.network.parameters(), lr=float(cfg.get("lr", 1e-3)), momentum=0.9)
+    step_seconds = []
+    for index in range(int(n_steps)):
+        image, boxes, _uid = samples[index % len(samples)]
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        started = time.perf_counter()
+        stats = run_training_step(model, opt, image, boxes, patch_size=patch_size, device=device)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        step_seconds.append(time.perf_counter() - started)
+        print(f"BENCH_STEP index={index + 1} seconds={step_seconds[-1]:.3f} loss={stats['loss']}", flush=True)
+        if stats["skipped"] or stats["loss"] is None:
+            raise RuntimeError("benchmark train step kept no box")
+
+    infer_seconds = []
+    infer_shapes = []
+    val_load_seconds = []
+    for image_path, meta, _positives in val_rows:
+        elapsed, scaled = _read(image_path, meta)
+        val_load_seconds.append(elapsed)
+        tensor = prepare_detector_image(scaled, device=device)
+        model.eval()
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        started = time.perf_counter()
+        with torch.no_grad():
+            model(tensor, use_inferer=True)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        infer_seconds.append(time.perf_counter() - started)
+        print(
+            f"BENCH_INFER seconds={infer_seconds[-1]:.3f} load_seconds={elapsed:.3f} shape={tuple(int(v) for v in tensor.shape)}",
+            flush=True,
+        )
+        infer_shapes.append([int(v) for v in tensor.shape])
+    return {
+        "train_load_seconds": load_seconds,
+        "train_step_seconds": step_seconds,
+        "val_load_seconds": val_load_seconds,
+        "val_infer_seconds": infer_seconds,
+        "val_shapes": infer_shapes,
+        "n_train_series": len(train_rows),
+        "mean_train_load_s": float(np.mean(load_seconds)),
+        "mean_train_step_s": float(np.mean(step_seconds)),
+        "mean_val_infer_s": float(np.mean(infer_seconds)),
         "scale": "production" if _is_production_scale(cfg, patch_size) else "reduced",
     }
 

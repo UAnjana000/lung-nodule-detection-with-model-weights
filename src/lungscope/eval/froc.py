@@ -29,13 +29,14 @@ def ras_point_to_lps(point) -> np.ndarray:
     return LPS_TO_RAS @ vector
 
 
-def compute_froc(predictions, truths, ignores) -> dict:
+def compute_froc(predictions, truths, ignores, *, scan_count: int | None = None) -> dict:
     """Sensitivity at each false-positive rate in :data:`FP_PER_SCAN`.
 
     ``predictions`` items need ``series_uid``, ``score`` and ``center_xyz`` (LPS mm).
     ``truths`` and ``ignores`` items need ``series_uid``, ``center_xyz`` and
     ``diameter_mm``. The scan count is the union of series ids in the three lists, which
-    is the denominator of false positives per scan.
+    ``scan_count``, when set, is the denominator instead of the number of series that
+    happen to appear in the three lists. Validation uses it so empty scans still count.
 
     The returned dict has ``sensitivity_at`` keyed by those rates, plus ``fp_per_scan``
     and ``sensitivity`` as parallel lists in the same order.
@@ -56,7 +57,7 @@ def compute_froc(predictions, truths, ignores) -> dict:
     for item in predictions:
         scans.add(str(item["series_uid"]))
 
-    n_scans = max(len(scans), 1)
+    denominator = max(len(scans), 1) if scan_count is None else max(int(scan_count), 1)
     n_truths = len(truths)
     used: set[tuple[str, int]] = set()
     curve: list[tuple[float, float]] = []
@@ -78,14 +79,14 @@ def compute_froc(predictions, truths, ignores) -> dict:
             false_positives += 1
             counted = True
         if counted and n_truths:
-            curve.append((false_positives / n_scans, true_positives / n_truths))
+            curve.append((false_positives / denominator, true_positives / n_truths))
 
     sensitivity = [_sensitivity_at(curve, rate) for rate in FP_PER_SCAN]
     return {
         "fp_per_scan": list(FP_PER_SCAN),
         "sensitivity": sensitivity,
         "sensitivity_at": {rate: value for rate, value in zip(FP_PER_SCAN, sensitivity)},
-        "n_scans": len(scans),
+        "n_scans": denominator,
         "n_truths": n_truths,
         "n_predictions": len(predictions),
     }

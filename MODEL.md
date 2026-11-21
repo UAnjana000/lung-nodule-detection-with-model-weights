@@ -4,10 +4,9 @@ Live session memory. Read this before touching code. Keep under 300 lines; appen
 
 ## Status
 
-- Current step: **09. Gate D is DEFERRED. A bundle fine-tune checkpoint is on Drive.**
-- State: **Random-init overfit ratio 0.0698 is VERIFIED. Phantom 12 mm at 4.88 mm is DEFERRED. Bundle fine-tune, 80 steps, loss 0.1453 to 0.1014, peak 3891.7 MiB, checkpoint `gdrive:lungscope/runs/detector/step09_finetune.pt` (83,722,787 bytes). Not `step-09-pass`.**
-- Last passed gate: step 08 (`step-08-pass`)
-- Blocker: validation FROC and the full 43-shard run are not done. Balance **92.74**. Authorized floor **90.52**. 0 assignments, 0.00/hr.
+- Current step: **09 Gate E running, cap 30 units from 92.68**
+- State: **Train-only filter tested. Gate D still deferred until the selected checkpoint is measured. No tag yet.**
+- Starting balance: **92.68**. Stop before **62.68** (29 units spent, under the 30-unit approval). 0 assignments at launch.
 
 ## Resume here (Execution Plan — Stages A to E)
 
@@ -117,4 +116,4 @@ Full Step 00–05 function map is preserved in `docs/HISTORY.md`. Additions / ac
 
 ## Next command
 
-Next GPU work is a validation FROC or step 10, only inside the remaining 2.22 units above balance 90.52. Do not rerun the phantom. Do not restore all 43 shards.
+Do not start the 20-epoch or 50-epoch run. The subset timing puts 20 epochs plus both val passes and one full restore at about 5.6 h and 10.9 units, and 50 epochs at about 12.4 h and 24.0 units, at 1.94/hr. Balance **92.68**. Gate D stays deferred. Gate E stays paused.
