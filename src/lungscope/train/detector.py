@@ -444,21 +444,35 @@ def _is_production_scale(cfg: dict, patch_size) -> bool:
     return backbone == "resnet50" and tuple(int(v) for v in patch_size) == (192, 192, 80)
 
 
-def overfit_two_scans(cfg: dict, cache_dir: Path, steps: int = 40) -> dict:
+def overfit_two_scans(
+    cfg: dict,
+    cache_dir: Path,
+    steps: int = 40,
+    *,
+    weights_path: Path | None = None,
+    checkpoint_path: Path | None = None,
+) -> dict:
     """Train on two cached series until the loss is timed.
 
     Patches are the configured size, not the whole scan. Every positive box on the scan
     is translated into that patch and clipped; boxes outside the visibility rule are
     dropped with their labels. ``passed`` is the step 09 rule: final loss below 20% of
     the first loss. A reduced backbone or patch reports ``scale="reduced"`` and does not
-    stand in for the production 192×192×80 ResNet-50 run.
+    stand in for the production 192×192×80 ResNet-50 run. ``weights_path`` strict-loads
+    the published bundle before the first step.
     """
     import nibabel as nib
+
+    from lungscope.models.detector import load_detector_checkpoint
 
     chosen = select_overfit_records(cache_dir, 2)
     patch_size = tuple(int(v) for v in cfg.get("patch_size", (192, 192, 80)))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = build_detector(cfg.get("arch_args")).to(device)
+    if weights_path is not None:
+        blob = torch.load(weights_path, map_location="cpu", weights_only=False)
+        load_detector_checkpoint(model, blob)
+        model.to(device)
     opt = torch.optim.SGD(
         model.network.parameters(),
         lr=float(cfg.get("lr", 1e-3)),
@@ -508,9 +522,21 @@ def overfit_two_scans(cfg: dict, cache_dir: Path, steps: int = 40) -> dict:
         "box_regression": regression,
         "scale": "production" if _is_production_scale(cfg, patch_size) else "reduced",
         "series_uids": [sample[2] for sample in samples],
+        "initialized_from": str(weights_path) if weights_path is not None else "random",
     }
     if device.type == "cuda":
         report["gpu_peak_mib"] = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
+    if checkpoint_path is not None:
+        target = Path(checkpoint_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "state_dict": model.network.state_dict(),
+                "metrics": {"loss": report["last"], "ratio": report["ratio"], "steps": report["steps"]},
+            },
+            target,
+        )
+        report["checkpoint"] = str(target)
     return report
 
 

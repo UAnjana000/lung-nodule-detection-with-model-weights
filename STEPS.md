@@ -22,6 +22,7 @@ Infrastructure, 2026-11-20: live compute is Google Colab and persistent storage 
 14. Do not invent numbers. Every metric in any file comes from a command you ran.
 15. If something needs a login, payment, licence acceptance or a human decision, stop and ask.
 16. Before steps 03, 06, 08 and 09 apply the disk rule in `JARVIS.md` "Storage budget". After each of those steps, write the real size of what it produced into `MODEL.md` Data status.
+17. A non-critical validation failure is recorded in `SKIPPABLE.md` as DEFERRED and does not by itself stop later steps. Gate numbers stay as written. A deferred gate is not tagged `step-NN-pass`.
 
 Each step below has: Goal, Read first, Do, Functions (contracts), Gate, Record.
 

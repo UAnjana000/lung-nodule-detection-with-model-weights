@@ -90,7 +90,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--full", action="store_true", help="restore all 43 detector shards")
     parser.add_argument("--shards", default="", help="comma-separated shard indexes, for example 0")
-    parser.add_argument("--overfit", action="store_true", help="run the configured overfit after the restore")
+    parser.add_argument("--overfit", action="store_true", help="run the overfit after the restore")
+    parser.add_argument("--from-bundle", action="store_true", help="strict-load the published bundle before the overfit")
     parser.add_argument(
         "--steps",
         type=int,
@@ -137,8 +138,21 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_yaml(settings.repo_root / "configs" / "detector.yaml")
     benchmark = int(cfg.get("benchmark_steps", 40))
     steps = int(args.steps) if args.steps else benchmark
+    weights = None
+    if args.from_bundle:
+        weights = settings.bundles_dir / "lung_nodule_ct_detection" / "models" / "model.pt"
+        if not weights.is_file():
+            print(f"STEP09_WEIGHTS_MISSING {weights}", flush=True)
+            return 1
+    checkpoint = Path("/tmp/step09_finetune.pt")
     started = time.time()
-    result = overfit_two_scans(cfg, det_dir, steps=steps)
+    result = overfit_two_scans(
+        cfg,
+        det_dir,
+        steps=steps,
+        weights_path=weights,
+        checkpoint_path=checkpoint,
+    )
     result["seconds"] = round(time.time() - started, 1)
     result["benchmark_steps"] = benchmark
     print("STEP09_OVERFIT " + json.dumps(result), flush=True)
@@ -147,6 +161,14 @@ def main(argv: list[str] | None = None) -> int:
     from colab_stage_c import _rclone
 
     _rclone("copy", str(out), "gdrive:lungscope/runs/detector/", check=False)
+    if checkpoint.is_file():
+        _rclone("copy", str(checkpoint), "gdrive:lungscope/runs/detector/", check=False)
+    if args.from_bundle:
+        print(
+            f"STEP09_FINETUNE_RC=0 steps={steps} last={result['last']} ratio={result['ratio']}",
+            flush=True,
+        )
+        return 0
     if steps < benchmark:
         print(
             f"STEP09_SMOKE_RC=0 steps={steps} scale={result['scale']} "

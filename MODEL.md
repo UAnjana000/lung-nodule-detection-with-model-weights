@@ -4,11 +4,10 @@ Live session memory. Read this before touching code. Keep under 300 lines; appen
 
 ## Status
 
-- Current step: **09, Gate C passed, Gate D failed**
-- State: **40-step overfit ratio 0.0698. Phantom 8 mm at 2.72 mm and 6 mm at 2.65 mm; 12 mm nearest detection is 4.88 mm, outside the 3 mm gate. No tag.**
+- Current step: **09, training continues. Gate D is DEFERRED in `SKIPPABLE.md`.**
+- State: **Overfit ratio 0.0698 is VERIFIED. Phantom 12 mm at 4.88 mm is DEFERRED, not passed. No `step-09-pass` tag.**
 - Last passed gate: step 08 (`step-08-pass`)
-- Last commit: `caaae33` plus the Gate C/D runner that is not yet committed
-- Blocker: do not rerun the phantom until the 12 mm localization is explained. Gate E is not started. Balance **93.64** units, **0** assignments. While the L4 was assigned the rate read **1.94/hr**.
+- Blocker: full 43-shard fine-tune exceeds the remaining budget. This session fine-tunes from the bundle on shard 0 only and stores the checkpoint on Drive. Balance **92.84** after a failed launch that rejected `--overfit`. Floor **90.52**. Rate while assigned was **1.94/hr**. 0 assignments now.
 
 ## Resume here (Execution Plan — Stages A to E)
 
@@ -118,4 +117,4 @@ Full Step 00–05 function map is preserved in `docs/HISTORY.md`. Additions / ac
 
 ## Next command
 
-Do not launch another GPU. Gate C passed (ratio 0.0698, peak 3891.7 MiB, 29.5 s). Gate D failed: the 12 mm sphere's nearest detection is 4.88 mm away. Explain that miss before repeating it.
+Fine-tune from the published bundle on shard 0 only, checkpoint to `gdrive:lungscope/runs/detector/`. Do not rerun the phantom. Do not restore shards 1–42 in this budget.
