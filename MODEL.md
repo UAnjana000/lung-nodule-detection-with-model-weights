@@ -4,10 +4,10 @@ Live session memory. Read this before touching code. Keep under 300 lines; appen
 
 ## Status
 
-- Current step: **09, training continues. Gate D is DEFERRED in `SKIPPABLE.md`.**
-- State: **Overfit ratio 0.0698 is VERIFIED. Phantom 12 mm at 4.88 mm is DEFERRED, not passed. No `step-09-pass` tag.**
+- Current step: **09. Gate D is DEFERRED. A bundle fine-tune checkpoint is on Drive.**
+- State: **Random-init overfit ratio 0.0698 is VERIFIED. Phantom 12 mm at 4.88 mm is DEFERRED. Bundle fine-tune, 80 steps, loss 0.1453 to 0.1014, peak 3891.7 MiB, checkpoint `gdrive:lungscope/runs/detector/step09_finetune.pt` (83,722,787 bytes). Not `step-09-pass`.**
 - Last passed gate: step 08 (`step-08-pass`)
-- Blocker: full 43-shard fine-tune exceeds the remaining budget. This session fine-tunes from the bundle on shard 0 only and stores the checkpoint on Drive. Balance **92.84** after a failed launch that rejected `--overfit`. Floor **90.52**. Rate while assigned was **1.94/hr**. 0 assignments now.
+- Blocker: validation FROC and the full 43-shard run are not done. Balance **92.74**. Authorized floor **90.52**. 0 assignments, 0.00/hr.
 
 ## Resume here (Execution Plan — Stages A to E)
 
@@ -117,4 +117,4 @@ Full Step 00–05 function map is preserved in `docs/HISTORY.md`. Additions / ac
 
 ## Next command
 
-Fine-tune from the published bundle on shard 0 only, checkpoint to `gdrive:lungscope/runs/detector/`. Do not rerun the phantom. Do not restore shards 1–42 in this budget.
+Next GPU work is a validation FROC or step 10, only inside the remaining 2.22 units above balance 90.52. Do not rerun the phantom. Do not restore all 43 shards.
