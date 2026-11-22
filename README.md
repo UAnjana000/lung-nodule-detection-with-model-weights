@@ -15,17 +15,17 @@ previously lived. `ENVIRONMENT.md` records the workstation and current Colab env
 
 ## Run locally
 
-Use Python 3.10–3.13, Git LFS, and a platform-compatible PyTorch build. Install PyTorch first,
-then install the repository's Python requirements. On Windows PowerShell, run from the
-repository root.
+Use Python 3.10–3.13 and Git LFS. The Windows CPU path was exercised with PyTorch 2.15.0
+and MONAI 1.6.1. Run from the repository root in PowerShell.
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-git lfs pull
+$lungscopePython = (Resolve-Path .venv\Scripts\python.exe).Path
+& $lungscopePython -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0+cpu
+& $lungscopePython -m pip install -r requirements.txt monai==1.6.1
+git lfs checkout
 $env:PYTHONPATH = (Resolve-Path src).Path
-python -m uvicorn backend.app:create_app --factory --host 127.0.0.1 --port 8000 --no-access-log
+& $lungscopePython -m uvicorn backend.app:create_app --factory --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
 The launch command assumes a PyTorch build is already installed in the environment. A CUDA build
@@ -46,9 +46,16 @@ The live server uses the three registered versions from `model_weights/MANIFEST.
 `http://localhost:8000/?demo=1` or by opening `frontend/index.html?demo=1` in a browser
 with the backend stopped.
 
+The validated detector is registered as `epoch03-val151-20261122`. The segmenter and
+classifier release gates are still open. The approved preview is at `http://localhost:8000/?demo=1`.
+The experimental validation case on port 8001 uses candidate weights identified in
+`docs/EVALUATION.md`.
+
 Uploads, per-scan results and PNG source volumes are stored in `storage/scans/` by default.
 Set `LUNGSCOPE_STORAGE_DIR` to use another local directory. To require API authentication,
 set `LUNGSCOPE_API_TOKEN` in the process environment and enter the value in the dashboard.
+The dashboard keeps the scan and active job IDs in the loopback URL so a reload can resume progress
+or reopen a completed case. Enter the token again when reopening an authenticated case.
 Patient details and review notes entered in the browser stay in the current page and appear
 in the printed report.
 
