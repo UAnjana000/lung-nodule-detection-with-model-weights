@@ -205,13 +205,17 @@ def main(argv=None):
         report["elapsed_seconds"] = time.perf_counter() - started
         report["last_epoch"] = result["epoch"]
         report["last_step"] = result["steps"]
+        if args.task == "segmenter":
+            validation_files = ("validation-cases.json", "validation-shift5-cases.json")
+        else:
+            validation_files = (f"validation-epoch-{report['selected_epoch']:03d}.json",)
+        report["validation_files_sha256"] = {name: sha256_file(directory / name) for name in validation_files}
+        for name in validation_files:
+            _rclone_copyto(directory / name, f"{remote}/{name}")
     report["execution_source"] = source
     receipt = directory / "evaluation.json"
     receipt.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     _rclone_copyto(receipt, f"{remote}/evaluation.json")
-    if args.task == "segmenter" and args.phase != "overfit":
-        for name in ("validation-cases.json", "validation-shift5-cases.json"):
-            _rclone_copyto(directory / name, f"{remote}/{name}")
     print("NODULE_EXPERIMENT " + json.dumps(report), flush=True)
     return 1 if report.get("passed") is False else 0
 

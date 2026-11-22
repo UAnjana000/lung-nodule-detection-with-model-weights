@@ -230,29 +230,39 @@ def _rclone_copyto(src: Path, remote: str) -> None:
     config = os.environ.get("RCLONE_CONFIG", "/root/.config/rclone/rclone.conf")
     if not Path(config).is_file():
         return
+    assumed_bytes_per_second = 2 * 1024 * 1024
+    transfer_seconds = (src.stat().st_size + assumed_bytes_per_second - 1) // assumed_bytes_per_second
+    timeout = min(900, max(120, 90 + transfer_seconds))
     for attempt in range(1, 3):
-        proc = subprocess.run(
-            [
-                "rclone",
-                "copyto",
-                str(src),
-                remote,
-                "--config",
-                config,
-                "--drive-chunk-size",
-                "128M",
-                "--checksum",
-                "--tpslimit",
-                "2",
-                "--retries",
-                "1",
-                "--low-level-retries",
-                "1",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
+        try:
+            proc = subprocess.run(
+                [
+                    "rclone",
+                    "copyto",
+                    str(src),
+                    remote,
+                    "--config",
+                    config,
+                    "--drive-chunk-size",
+                    "128M",
+                    "--checksum",
+                    "--tpslimit",
+                    "2",
+                    "--retries",
+                    "1",
+                    "--low-level-retries",
+                    "1",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            if attempt == 2:
+                raise RuntimeError(f"gave up syncing {src.name} to {remote}") from exc
+            print(f"checkpoint {src.name} exceeded {timeout}s; retry in 5s", flush=True)
+            time.sleep(5)
+            continue
         if proc.returncode == 0:
             return
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
@@ -300,7 +310,9 @@ def sync_epoch(model_name: str, run_name: str, directory: Path) -> None:
             raise RuntimeError(f"Drive checkpoint digest mismatch for {name}")
         receipt["files"][name] = {"path": relative, "sha256": digest, "bytes": size}
     pointer = directory / "checkpoint.json"
-    pointer.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    temporary = pointer.with_suffix(".tmp")
+    temporary.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(pointer)
     _rclone_copyto(pointer, f"{remote_dir}/checkpoint.json")
     print(f"CHECKPOINT_DURABLE {remote_dir}/checkpoint.json epoch={epoch}", flush=True)
 

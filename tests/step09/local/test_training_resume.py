@@ -1,6 +1,8 @@
 """Small CPU fixtures that exercise the production epoch loops."""
 
 import json
+import subprocess
+import time
 
 import nibabel as nib
 import numpy as np
@@ -11,6 +13,7 @@ import torch
 from lungscope.data.splits import load_split
 from lungscope.settings import reload_settings
 from lungscope.train import classifier, detector, segmenter
+from lungscope.train.common import _rclone_copyto
 
 
 @pytest.fixture
@@ -37,6 +40,28 @@ def equal_state(a, b):
             equal_state(left, right)
     else:
         assert a == b
+
+
+def test_checkpoint_upload_retries_process_timeout_once(tmp_path, monkeypatch):
+    source = tmp_path / "last.pt"
+    source.write_bytes(b"checkpoint")
+    configuration = tmp_path / "rclone.conf"
+    configuration.touch()
+    monkeypatch.setenv("RCLONE_CONFIG", str(configuration))
+    attempts, delays = [], []
+
+    def timed_process(command, *, capture_output, text, timeout):
+        attempts.append((command, timeout))
+        if len(attempts) == 1:
+            raise subprocess.TimeoutExpired(command, timeout)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", timed_process)
+    monkeypatch.setattr(time, "sleep", delays.append)
+    _rclone_copyto(source, "gdrive:fixture/last.pt")
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert attempts[0][1] == 120 and delays == [5]
+    assert "--checksum" in attempts[0][0]
 
 
 def compare_resume(trainer, cfg, root, **kwargs):
