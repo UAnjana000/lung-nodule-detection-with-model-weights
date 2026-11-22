@@ -10,6 +10,7 @@ and jitters the 96³ crop by up to 8 mm inside the 128³ cube.
 from __future__ import annotations
 
 import argparse
+import math
 from pathlib import Path
 
 import numpy as np
@@ -63,6 +64,12 @@ def train(
     seed = int(cfg.get("seed", 17))
     seed_training(seed)
     model = build_segmenter(cfg.get("arch_args")).to(device)
+    foreground_prior = cfg.get("foreground_prior")
+    if foreground_prior is not None:
+        probability = float(foreground_prior)
+        if not 0.0 < probability < 1.0:
+            raise ValueError("foreground prior must be in (0, 1)")
+        torch.nn.init.constant_(model.conv_final[-1].conv.bias, math.log(probability / (1.0 - probability)))
     opt = torch.optim.AdamW(
         model.parameters(),
         lr=float(cfg.get("lr", 2e-4)),

@@ -332,6 +332,7 @@ def test_reduced_overfit_train_and_inference_run_the_production_prep(tmp_path: P
     box = {"box": [24, 24, 24, 12, 12, 8], "n_readers": 3, "label": 1}
     _write_scan(cache, "scan-a", [box, {"box": [28, 26, 24, 6, 6, 6], "n_readers": 3, "label": 1}])
     _write_scan(cache, "scan-b", [box])
+    _write_scan(cache, "first-val", [box], split="val")
     _write_scan(cache, "empty", [])
     selected = select_overfit_records(cache, 2)
     assert [record["meta"]["series_uid"] for record in selected] == ["scan-a", "scan-b"]

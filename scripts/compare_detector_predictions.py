@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from collections import defaultdict
 from pathlib import Path
@@ -10,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from lungscope.data.detector_shards import sha256_file
 from lungscope.eval.end_to_end import _truths
 from lungscope.eval.froc import _closest_unused, _within_any, compute_froc
 
@@ -81,6 +83,7 @@ def compare(baseline, candidate, scans, nodules, replicates=2000):
         differences.append(scores[1] - scores[0])
     return {
         "baseline": tables[0], "candidate": tables[1], "validation_patients": len(patients),
+        "prediction_identities": dict(zip(("baseline", "candidate"), ids)),
         "confidence_interval_95_candidate_minus_baseline": np.quantile(differences, [0.025, 0.975]).tolist(),
         "paired_patient_bootstraps": replicates, "seed": 17,
         "last_score_at_max_1fp_sensitivity": {"baseline": points[0][1], "candidate": points[1][1]},
@@ -94,9 +97,24 @@ def main():
     parser.add_argument("--scans", type=Path, required=True)
     parser.add_argument("--nodules", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--receipts", type=Path, nargs=2, metavar=("BASELINE", "CANDIDATE"))
     args = parser.parse_args()
-    records = [json.loads(path.read_text(encoding="utf-8")) for path in (args.baseline, args.candidate)]
+    paths = (args.baseline, args.candidate)
+    roles = ("baseline", "candidate")
+    records = [json.loads(path.read_text(encoding="utf-8")) for path in paths]
     result = compare(*records, pd.read_parquet(args.scans), pd.read_parquet(args.nodules))
+    result["prediction_sha256"] = {role: sha256_file(path) for role, path in zip(roles, paths)}
+    if args.receipts:
+        result["verified_receipt_sha256"] = {}
+        for role, record, path in zip(roles, records, args.receipts):
+            receipt = json.loads(path.read_text(encoding="utf-8"))
+            identity = record["identity"]
+            evaluation_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+            keys = ("fp_per_scan", "sensitivity", "n_scans", "n_truths", "n_predictions")
+            if (receipt["evaluation_id"] != evaluation_id or receipt["identity"] != identity
+                    or any(receipt[key] != result[role][key] for key in keys)):
+                raise ValueError(f"{role} receipt disagrees with the reproduced FROC calculation")
+            result["verified_receipt_sha256"][role] = sha256_file(path)
     args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result), flush=True)
 

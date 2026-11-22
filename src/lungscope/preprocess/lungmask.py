@@ -39,8 +39,7 @@ def lung_mask(scan, *, config=None) -> np.ndarray:
     Steps, each of which exists because skipping it fails on real data:
 
     1. threshold at the configured HU (lungs are air, well below soft tissue);
-    2. keep the connected components that together carry most of the supra-threshold volume,
-       which discards trachea, bowel gas and the scanner's air outside the body;
+    2. remove external air within each slice, then reject tiny 3D components;
     3. fill holes so vessels inside a lung do not appear as "not lung";
     4. open lightly, because the two lungs touch at the anterior junction and would otherwise
        merge into one component -- and then ``describe_location`` could never say "left" or
@@ -59,37 +58,20 @@ def lung_mask(scan, *, config=None) -> np.ndarray:
     if not air.any():
         return np.zeros(array.shape, dtype=bool)
 
+    # A lung can reach the first or last acquired slice. Exterior air can also touch it
+    # in one slice. Removing the entire edge-connected 3D component discards the lung.
+    for layer in air:
+        layer &= ndimage.binary_fill_holes(~layer)
+
     labels, count = ndimage.label(air)
     if count > 1:
         sizes = np.bincount(labels.ravel())
-        sizes[0] = 0  # background
-        # Air outside the body is the largest supra-threshold component in most scans, and it
-        # touches the volume's edge. Dropping border-touching components is what separates the
-        # lungs from the air the patient is lying in; taking "the biggest components" instead
-        # produced a mask covering 72% of the phantom.
-        touching = np.unique(
-            np.concatenate(
-                [
-                    labels[0, :, :].ravel(),
-                    labels[-1, :, :].ravel(),
-                    labels[:, 0, :].ravel(),
-                    labels[:, -1, :].ravel(),
-                    labels[:, :, 0].ravel(),
-                    labels[:, :, -1].ravel(),
-                ]
-            )
-        )
-        keep = np.zeros_like(sizes, dtype=bool)
-        keep[1:] = sizes[1:] > 0
-        keep[touching] = False
-        if keep.any():
-            # ...and never keep a sliver: below `min_component_share` of the largest real
-            # component it is trachea or bowel gas, not a lung.
-            smallest = config.min_component_share * float(sizes[keep].max())
-            keep &= sizes >= smallest
-        lungs = np.isin(labels, np.flatnonzero(keep))
+        sizes[0] = 0
+        keep = sizes >= config.min_component_share * sizes.max()
+        keep[0] = False
+        lungs = keep[labels]
     else:
-        lungs = air.copy()
+        lungs = air
 
     # Fill internal holes (vessels, airways) but not the whole chest: a hole larger than the
     # configured share of the image is a body cavity, not a vessel.

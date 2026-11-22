@@ -160,6 +160,22 @@ def test_lung_mask_covers_the_lungs_and_excludes_the_body(phantom) -> None:
     assert not mask[z, y, x], "the body at the phantom centre was called lung"
 
 
+def test_lung_mask_keeps_lungs_at_the_acquired_slice_boundary() -> None:
+    from lungscope.io.geometry import Scan
+    from lungscope.preprocess.lungmask import LungMaskParameters, lung_mask
+
+    image = np.full((16, 32, 32), -990, dtype=np.int16)
+    image[:, 3:29, 3:29] = 40
+    image[:, 8:24, 6:14] = -850
+    image[:, 8:24, 18:26] = -850
+    image[0, :9, 10] = -990
+    scan = Scan(image, (1.0, 1.0, 1.0), (0.0, 0.0, 0.0))
+    mask = lung_mask(scan, config=LungMaskParameters())
+    assert mask[8, 16, 10] and mask[8, 16, 20]
+    assert not mask[8, 16, 16]
+    assert not mask[:, 0, :].any()
+
+
 def test_lung_mask_finds_two_components_of_similar_size(phantom) -> None:
     from lungscope.preprocess.lungmask import lung_mask, split_sides
 

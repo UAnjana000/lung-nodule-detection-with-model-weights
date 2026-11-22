@@ -509,10 +509,12 @@ def run_detector_inference(model, image, boxes_cccwhd, *, patch_size, device=Non
 
 
 def select_overfit_records(cache_dir: Path, n: int = 2) -> list[dict]:
-    """The first ``n`` sorted series that contain a nodule marked by at least 3 readers."""
+    """The first ``n`` train series that contain a nodule marked by at least 3 readers."""
     chosen = []
     for path in sorted(cache_dir.glob("*.boxes.json")):
         meta = json.loads(path.read_text(encoding="utf-8"))
+        if meta.get("split") != "train":
+            continue
         positives = [box for box in meta.get("boxes", []) if int(box.get("n_readers", 0)) >= 3]
         if not positives:
             continue
@@ -521,7 +523,7 @@ def select_overfit_records(cache_dir: Path, n: int = 2) -> list[dict]:
             break
     if len(chosen) < n:
         raise RuntimeError(
-            f"need {n} detector series that contain a nodule marked by >= 3 readers; found {len(chosen)}"
+            f"need {n} training series that contain a nodule marked by >= 3 readers; found {len(chosen)}"
         )
     return chosen
 
@@ -550,9 +552,13 @@ def overfit_two_scans(
     """
     import nibabel as nib
 
+    from lungscope.data.splits import load_split
     from lungscope.models.detector import load_detector_checkpoint
 
     chosen = select_overfit_records(cache_dir, 2)
+    selected_patients = {str(row["meta"]["patient_id"]) for row in chosen if "patient_id" in row["meta"]}
+    if selected_patients and not selected_patients.issubset(set(load_split("train")["patient_id"].astype(str))):
+        raise ValueError("detector overfit includes a patient outside the frozen training split")
     patch_size = tuple(int(v) for v in cfg.get("patch_size", (192, 192, 80)))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = build_detector(cfg.get("arch_args")).to(device)

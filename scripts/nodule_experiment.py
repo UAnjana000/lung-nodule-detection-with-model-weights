@@ -77,6 +77,7 @@ def main(argv=None):
     parser.add_argument("--lambda-ce", type=float, help="explicit CE weight for a distinct segmenter trial")
     parser.add_argument("--positive-weight", type=float, help="positive BCE weight for a distinct segmenter trial")
     parser.add_argument("--dice-squared", action="store_true", help="square the Dice denominator terms for a segmenter trial")
+    parser.add_argument("--foreground-prior", type=float, help="segmenter output bias initialization probability")
     parser.add_argument("--evaluation-normalization", choices=("running", "per_crop"))
     parser.add_argument("--focused-loss-size", type=int, help="segmenter experiment with a supplemental centre loss")
     parser.add_argument("--balance-exponent", type=float, help="classifier weighting and sampling exponent")
@@ -104,6 +105,10 @@ def main(argv=None):
         if args.task != "segmenter":
             raise ValueError("--dice-squared applies to the segmenter")
         cfg["dice_squared"] = True
+    if args.foreground_prior is not None:
+        if args.task != "segmenter" or not 0.0 < args.foreground_prior < 1.0:
+            raise ValueError("--foreground-prior requires a segmenter probability in (0, 1)")
+        cfg["foreground_prior"] = args.foreground_prior
     if args.evaluation_normalization is not None:
         if args.task != "classifier":
             raise ValueError("--evaluation-normalization applies to the classifier")
