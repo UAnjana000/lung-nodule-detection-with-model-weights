@@ -208,7 +208,7 @@ def load_nodules(path: Path | None = None):
 
     from lungscope.settings import get_settings
 
-    return _load(Path(path or (get_settings().repo_root / "data" / "nodules.parquet")))
+    return _load(Path(path or (get_settings().data_dir / "nodules.parquet")))
 
 
 def load_mask_npz(path: Path) -> tuple[np.ndarray, np.ndarray, tuple[float, float, float]]:

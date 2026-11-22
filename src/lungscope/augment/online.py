@@ -785,7 +785,7 @@ def _build_transform(name: str, config: AugmentConfig, profile: str | None):
         return _rand_affined(
             keys=both,
             prob=float(params["prob"]),
-            rotate_range=(0.0, 0.0, float(np.deg2rad(params["max_deg"]))),
+            rotate_range=(float(np.deg2rad(params["max_deg"])), 0.0, 0.0),
             mode=("bilinear", "nearest"),
             padding_mode="zeros",
             lazy=False,
@@ -800,21 +800,19 @@ def _build_transform(name: str, config: AugmentConfig, profile: str | None):
         return _rand_affined(
             keys=both,
             prob=float(params["prob"]),
-            scale_range=(low, high, low, high, low, high),
+            scale_range=((low, high),) * 3,
             mode=("bilinear", "nearest"),
             padding_mode="zeros",
             lazy=False,
         )
 
     if name == "translation":
-        # `translate_range` is a fraction of the input's own spatial size, so the YAML's
-        # `max_vox` is divided by the cube edge it was written for. Every grid here is 1 mm, so
-        # the fraction keeps the meaning "at most `max_vox` millimetres".
-        fraction = float(params["max_vox"]) / float(config.size_vox)
+        # MONAI specifies RandAffined translation in voxels.
+        maximum = float(params["max_vox"])
         return _rand_affined(
             keys=both,
             prob=float(params["prob"]),
-            translate_range=(-fraction, fraction) * 3,
+            translate_range=(maximum,) * 3,
             mode=("bilinear", "nearest"),
             padding_mode="zeros",
             lazy=False,

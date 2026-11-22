@@ -68,6 +68,7 @@ def register(model: str, version: str) -> None:
     block["versions"][version] = {
         "file": f"{model}/{version}.pt",
         "sha256": digest,
+        "bytes": pt_path.stat().st_size,
         "created": meta.get("created") or date.today().isoformat(),
         "git_commit": _git_commit(),
         "architecture": meta["architecture"],
@@ -75,9 +76,12 @@ def register(model: str, version: str) -> None:
         "trained_on": meta.get("trained_on", ""),
         "metrics": meta.get("metrics", {}),
         "thresholds": meta.get("thresholds", {}),
+        **{key: meta[key] for key in ("drive_path", "source_sha256", "evaluation_id", "code_sha256") if key in meta},
     }
     block["active"] = version
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    temporary = manifest_path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(manifest_path)
     print(f"registered {model} {version} as active")
 
 

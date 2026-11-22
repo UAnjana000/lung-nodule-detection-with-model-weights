@@ -11,6 +11,7 @@ the only two consumers are the location string and dropping detections outside t
 from __future__ import annotations
 
 import numpy as np
+from dataclasses import dataclass
 
 from lungscope.config import get_config
 
@@ -24,7 +25,15 @@ THIRD_MIDDLE = "middle"
 THIRD_LOWER = "lower"
 
 
-def lung_mask(scan) -> np.ndarray:
+@dataclass(frozen=True)
+class LungMaskParameters:
+    lung_threshold_hu: float = -320.0
+    min_component_share: float = 0.01
+    max_hole_share: float = 0.20
+    opening_iters: int = 2
+
+
+def lung_mask(scan, *, config=None) -> np.ndarray:
     """A boolean ``(Z, Y, X)`` mask of both lungs.
 
     Steps, each of which exists because skipping it fails on real data:
@@ -41,8 +50,8 @@ def lung_mask(scan) -> np.ndarray:
     """
     from scipy import ndimage
 
-    config = get_config()
-    array = np.asarray(scan.array, dtype=np.float32)
+    config = get_config() if config is None else config
+    array = np.asarray(scan.array)
     if not np.isfinite(array).all():
         array = np.nan_to_num(array, nan=config.lung_threshold_hu - 1.0)
 
@@ -136,7 +145,7 @@ def split_sides(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return labels == left_index, labels == right_index
 
 
-def describe_location(scan, mask: np.ndarray, xyz_mm) -> str:
+def describe_location(scan, mask: np.ndarray, xyz_mm, *, sides=None) -> str:
     """``"left upper third (approximate)"`` and friends, per `ARCHITECTURE.md` §4.
 
     Side comes from which lung component the point falls in, falling back to which side of the
@@ -151,7 +160,7 @@ def describe_location(scan, mask: np.ndarray, xyz_mm) -> str:
     index = np.asarray(world_to_voxel(scan, point))
     z, y, x = (int(round(v)) for v in index)
 
-    left, right = split_sides(mask)
+    left, right = split_sides(mask) if sides is None else sides
     side = _side_of(mask, left, right, point, (z, y, x))
     third = _third_of(scan, mask, float(point[2]))
     return f"{side} {third} third (approximate)"

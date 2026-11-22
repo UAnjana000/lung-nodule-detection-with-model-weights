@@ -116,34 +116,51 @@ def _mean(rows: list[dict], key: str) -> float:
     return float(np.mean([row[key] for row in rows])) if rows else 0.0
 
 
-def evaluate_segmenter(model, split: str, *, cases: list[dict] | None = None, input_size: int = 96) -> dict:
+def evaluate_segmenter(
+    model, split: str, *, cases=None, input_size: int = 96, window=(-1000.0, 400.0),
+    shift_mm: float = 0.0, dice_only: bool = False,
+) -> dict:
     """Score ``model`` on one split.
 
     Each case is ``image`` (HU, ZYX), ``mask``, ``spacing_xyz`` and optional ``origin_xyz``.
     When ``cases`` is omitted the nodule cache for ``split`` is read.
     """
-    rows = list(cases) if cases is not None else list(iter_segmenter_cases(split))
-    if not rows:
-        raise RuntimeError(f"no segmenter cases for split {split!r}")
+    if split not in {"train", "val"}:
+        raise ValueError("segmenter evaluation supports train and validation")
+    rows = cases if cases is not None else iter_segmenter_cases(split)
     model.eval()
     scored = []
-    window = (-1000.0, 400.0)
+    device = next(model.parameters(), torch.empty(0)).device
     with torch.no_grad():
         for case in rows:
-            image = center_crop(case["image"], input_size)
-            mask = center_crop(case["mask"], input_size)
+            spacing = case.get("spacing_xyz", (1.0, 1.0, 1.0))
+            start = [(axis - input_size) // 2 for axis in case["image"].shape]
+            start[2] += round(shift_mm / float(spacing[0]))
+            if any(offset < 0 or offset + input_size > axis for offset, axis in zip(start, case["image"].shape)):
+                raise ValueError("shifted crop falls outside the nodule context")
+            slices = tuple(slice(offset, offset + input_size) for offset in start)
+            image, mask = case["image"][slices], case["mask"][slices]
             scaled = window_unit(image, *window)
-            tensor = torch.as_tensor(scaled, dtype=torch.float32)[None, None]
+            tensor = torch.as_tensor(scaled, dtype=torch.float32, device=device)[None, None]
             logits = model(tensor)
             pred = torch.sigmoid(logits)[0, 0].cpu().numpy() >= 0.5
+            if dice_only:
+                true = mask != 0
+                size = int(pred.sum() + true.sum())
+                scored.append({"dice": 2.0 * (pred & true).sum() / size if size else 1.0})
+                continue
             scored.append(
                 pair_metrics(
                     pred,
                     mask,
-                    case.get("spacing_xyz", (1.0, 1.0, 1.0)),
+                    spacing,
                     case.get("origin_xyz", (0.0, 0.0, 0.0)),
                 )
             )
+    if not scored:
+        raise RuntimeError(f"no segmenter cases for split {split!r}")
+    if dice_only:
+        return {"n": len(scored), "dice": _mean(scored, "dice")}
     return {
         "n": len(scored),
         "dice": _mean(scored, "dice"),

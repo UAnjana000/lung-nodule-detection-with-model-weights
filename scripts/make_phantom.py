@@ -84,7 +84,7 @@ def voxel_grid_xyz() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return gx, gy, gz
 
 
-def build_array() -> np.ndarray:
+def build_array(spheres=SPHERES) -> np.ndarray:
     """The phantom volume as ``(Z, Y, X)`` ``int16`` HU."""
     gx, gy, gz = voxel_grid_xyz()
     array = np.full(gx.shape, AIR_HU, dtype=np.float64)
@@ -107,7 +107,7 @@ def build_array() -> np.ndarray:
         array[lung <= 1.0] = LUNG_HU
 
     # Spheres last, so they sit on top of the lung parenchyma.
-    for sphere in SPHERES:
+    for sphere in spheres:
         distance = np.sqrt(
             (gx - sphere.center_xyz[0]) ** 2
             + (gy - sphere.center_xyz[1]) ** 2
@@ -118,7 +118,7 @@ def build_array() -> np.ndarray:
     return np.rint(array).astype(np.int16)
 
 
-def build_truth(array: np.ndarray) -> dict:
+def build_truth(array: np.ndarray, spheres=SPHERES) -> dict:
     """Ground truth, including what was actually realised in the voxel grid."""
     gx, gy, gz = voxel_grid_xyz()
     truth: dict = {
@@ -132,7 +132,7 @@ def build_truth(array: np.ndarray) -> dict:
         "lung_hu": LUNG_HU,
         "spheres": [],
     }
-    for sphere in SPHERES:
+    for sphere in spheres:
         # Count only voxels inside *this* sphere, so the spheres cannot mask each
         # other when two share an HU value.
         distance = np.sqrt(
@@ -234,12 +234,22 @@ def write_dicom(array: np.ndarray, directory: Path) -> Path:
     return directory
 
 
-def make_phantom(out: Path) -> dict:
+def make_phantom(out: Path, *, seed: int | None = None) -> dict:
     """Build every representation and return the truth dict."""
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    array = build_array()
-    truth = build_truth(array)
+    spheres = SPHERES
+    if seed is not None:
+        rng = np.random.default_rng(seed)
+        spheres = tuple(
+            Sphere(sphere.name, tuple(np.asarray(sphere.center_xyz) + rng.uniform(-3, 3, size=3)),
+                   sphere.diameter_mm, sphere.hu)
+            for sphere in SPHERES
+        )
+    array = build_array(spheres)
+    truth = build_truth(array, spheres)
+    if seed is not None:
+        truth["seed"] = seed
     (out / "truth.json").write_text(json.dumps(truth, indent=2), encoding="utf-8")
     write_mhd(array, out / "phantom.mhd")
     write_dicom(array, out / "dicom")
@@ -253,9 +263,10 @@ def main(argv: list[str] | None = None) -> int:
         default="data/fixtures/phantom",
         help="output folder (default: data/fixtures/phantom)",
     )
+    parser.add_argument("--seed", type=int, help="generate reproducibly shifted sphere locations")
     args = parser.parse_args(argv)
 
-    truth = make_phantom(Path(args.out))
+    truth = make_phantom(Path(args.out), seed=args.seed)
     print(f"phantom written to {Path(args.out).resolve()}")
     for sphere in truth["spheres"]:
         print(

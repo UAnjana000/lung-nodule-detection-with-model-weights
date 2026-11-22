@@ -8,10 +8,8 @@ version = "0.1.0"
 description = "3D lung-nodule detection, segmentation and characterisation with a Grad-CAM review dashboard"
 readme = "README.md"
 # The Jarvis `pytorch` template ships Python 3.10.20 and a CUDA 13 torch 2.11.0+cu130
-# (measured, see ENVIRONMENT.md). ARCHITECTURE.md section 5.2 says 3.11; the template
-# cannot satisfy that, and every listed dependency supports 3.10, so the floor is 3.10
-# and the deviation is recorded in MODEL.md.
-requires-python = ">=3.10,<3.13"
+# (measured, see ENVIRONMENT.md). The workstation and Colab run Python 3.13.
+requires-python = ">=3.10,<3.14"
 
 # torch is deliberately absent: the Jarvis template already provides the CUDA build
 # that matches its driver, and listing it makes `jl run .` download it a second time.

@@ -16,52 +16,54 @@ TARGETS = ("ggo", "part_solid", "solid", "calcification")
 
 def compute_gradcam(model, classifier_input, target_index) -> np.ndarray:
     """One ``(64, 64, 64)`` float32 map in ``0..1`` for ``target_index`` 0..3."""
+    return classifier_cams(model, classifier_input, [int(target_index)])[1][TARGETS[int(target_index)]]
+
+
+def classifier_cams(model, classifier_input, indices=(0, 1, 2, 3)) -> tuple[torch.Tensor, dict]:
+    """Use one classifier forward for the logits and selected target maps."""
     model.eval()
-    params = list(model.parameters())
-    device = params[0].device if params else torch.device("cpu")
+    device = next(model.parameters(), torch.empty(0)).device
     tensor = torch.as_tensor(classifier_input, dtype=torch.float32, device=device)
     if tensor.ndim == 4:
         tensor = tensor.unsqueeze(0)
-    if tensor.ndim != 5:
+    if tuple(tensor.shape) != (1, 2, 64, 64, 64):
         raise ValueError(f"classifier input must be (B, 2, 64, 64, 64), got {tuple(tensor.shape)}")
-    activations: dict[str, torch.Tensor] = {}
-    gradients: dict[str, torch.Tensor] = {}
-    handles = []
+    indices = tuple(indices) if indices is not None else None
+    if indices is not None and (not indices or any(not 0 <= index < len(TARGETS) for index in indices)):
+        raise ValueError("Grad-CAM target is outside the classifier outputs")
+    activations = []
 
     def forward_hook(_module, _inputs, output):
-        activations["value"] = output
+        activations.append(output)
 
-    def backward_hook(_module, _grad_in, grad_out):
-        gradients["value"] = grad_out[0]
-
+    handle = model.layer4.register_forward_hook(forward_hook)
     try:
-        handles.append(model.layer4.register_forward_hook(forward_hook))
-        handles.append(model.layer4.register_full_backward_hook(backward_hook))
-        with torch.enable_grad():
-            with torch.autocast(device_type=tensor.device.type, enabled=False):
-                logits = model(tensor)
-                score = logits[:, int(target_index)].sum()
-                model.zero_grad(set_to_none=True)
-                score.backward()
-        activation = activations["value"]
-        gradient = gradients["value"]
-        weights = gradient.mean(dim=(2, 3, 4), keepdim=True)
-        cam = torch.relu((weights * activation).sum(dim=1, keepdim=True))
-        cam = F.interpolate(cam, size=(64, 64, 64), mode="trilinear", align_corners=False)[0, 0]
-        cam = cam - cam.min()
-        peak = cam.max()
-        if float(peak) > 0:
-            cam = cam / peak
-        return cam.detach().clamp(0, 1).float().cpu().numpy().astype(np.float32)
+        with torch.enable_grad(), torch.autocast(device_type=device.type, enabled=False):
+            logits = model(tensor.detach().requires_grad_(True))
+            if indices is None:
+                indices = (int(logits[0, :3].argmax()),)
+            activation = activations[0]
+            maps = {}
+            for offset, index in enumerate(indices, 1):
+                gradient = torch.autograd.grad(logits[0, index], activation, retain_graph=offset < len(indices))[0]
+                with torch.no_grad():
+                    weights = gradient.mean(dim=(2, 3, 4), keepdim=True)
+                    cam = torch.relu((weights * activation).sum(dim=1, keepdim=True))
+                    cam = F.interpolate(cam, size=(64, 64, 64), mode="trilinear", align_corners=False)[0, 0]
+                    cam = cam - cam.min()
+                    peak = cam.max()
+                    if float(peak) > 0:
+                        cam = cam / peak
+                    maps[TARGETS[index]] = cam.clamp(0, 1).float().cpu().numpy()
+            return logits.detach(), maps
     finally:
-        for handle in handles:
-            handle.remove()
+        handle.remove()
         model.eval()
 
 
 def compute_all_cams(model, classifier_input) -> dict[str, np.ndarray]:
     """One map per target: ggo, part_solid, solid, calcification."""
-    return {name: compute_gradcam(model, classifier_input, index) for index, name in enumerate(TARGETS)}
+    return classifier_cams(model, classifier_input)[1]
 
 
 def cam_inside_mask_ratio(cam, mask, spacing, dilate_mm: float = 3.0) -> float:

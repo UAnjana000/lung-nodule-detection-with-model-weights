@@ -16,17 +16,16 @@ import numpy as np
 import torch
 from monai.losses import DiceCELoss
 
-from lungscope.eval.seg_metrics import crop_with_jitter, iter_segmenter_cases, window_unit
+from lungscope.eval.seg_metrics import crop_with_jitter, evaluate_segmenter, window_unit
 from lungscope.models.segmenter import build_segmenter
 from lungscope.train.common import (
-    load_checkpoint,
+    EpochRun,
     load_yaml,
-    restore_run,
-    run_dir,
-    save_checkpoint,
-    sync_epoch,
-    write_metrics,
+    seed_training,
+    training_device,
+    update_parameters,
 )
+from lungscope.train.nodule_data import OnlineNoduleTransform, load_nodule_record, nodule_records
 
 
 def _tiny_steps(steps: int) -> list[float]:
@@ -51,52 +50,93 @@ def _tiny_steps(steps: int) -> list[float]:
     return losses
 
 
-def train(cfg: dict, *, resume: bool = False, tiny: bool = False, recipe: str | None = None, use_offline_aug: bool = False) -> dict:
+def train(
+    cfg: dict, *, resume: bool = False, tiny: bool = False, recipe: str | None = None,
+    use_offline_aug: bool = False, stop_after_epoch: int | None = None,
+) -> dict:
+    cfg = {**cfg, "recipe": recipe or cfg.get("recipe", "mix"),
+           "use_offline_aug": use_offline_aug or bool(cfg.get("use_offline_aug", False))}
     if tiny:
         losses = _tiny_steps(int(cfg.get("tiny_steps", 4)))
-        return {"losses": losses, "recipe": recipe or cfg.get("recipe", "mix"), "use_offline_aug": use_offline_aug}
-    model = build_segmenter(cfg.get("arch_args"))
+        return {"losses": losses, "recipe": cfg["recipe"], "use_offline_aug": cfg["use_offline_aug"]}
+    device = training_device(cfg)
+    seed = int(cfg.get("seed", 17))
+    seed_training(seed)
+    model = build_segmenter(cfg.get("arch_args")).to(device)
     opt = torch.optim.AdamW(
         model.parameters(),
         lr=float(cfg.get("lr", 2e-4)),
         weight_decay=float(cfg.get("weight_decay", 1e-4)),
     )
-    run_name = str(cfg.get("run_name", "segmenter"))
-    directory = run_dir(run_name)
-    if resume:
-        restore_run("segmenter", run_name, directory)
-        if (directory / "last.pt").is_file():
-            load_checkpoint(directory / "last.pt", model, opt)
-    loss_fn = DiceCELoss(sigmoid=True)
-    rng = np.random.default_rng(int(cfg.get("seed", 17)))
-    cases = list(iter_segmenter_cases("train"))
-    if not cases:
-        raise RuntimeError("segmenter training found no cached nodules")
+    epochs = int(cfg["epochs"])
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+    amp = bool(cfg.get("amp", True)) and device.type == "cuda"
+    scaler = torch.amp.GradScaler(device.type, enabled=amp)
+    records = nodule_records("train", offline=cfg["use_offline_aug"])
+    overfit = bool(cfg.get("overfit", False))
+    if overfit:
+        if cfg["use_offline_aug"] or cfg["recipe"] != "none" or len(records) < 8:
+            raise ValueError("segmenter overfit needs eight or more original, unaugmented training cases")
+        records = [records[index] for index in np.random.default_rng(seed).choice(len(records), 8, replace=False)]
+    validation = records if overfit else nodule_records("val")
+    transform = OnlineNoduleTransform("segmenter", cfg["recipe"], seed)
+    run = EpochRun(
+        "segmenter", cfg, model, opt, [records, validation, transform.configuration],
+        resume=resume, scheduler=scheduler, scaler=scaler,
+    )
+    loss_fn = DiceCELoss(sigmoid=True, lambda_ce=float(cfg.get("lambda_ce", 1.0)))
     window = tuple(cfg.get("window", [-1000.0, 400.0]))
-    jitter = float(cfg.get("jitter_mm", 8.0))
+    jitter = 0.0 if overfit else float(cfg.get("jitter_mm", 8.0))
     out = int(cfg.get("input_size", 96))
-    model.train()
-    last = 0.0
-    step = 0
-    for epoch in range(int(cfg.get("epochs", 1))):
-        for case in cases:
+    updates = int(cfg.get("updates_per_epoch", len(records)))
+    interval = int(cfg.get("validate_every", 1))
+    patience = int(cfg.get("patience", epochs))
+    end = min(epochs, stop_after_epoch) if stop_after_epoch is not None else epochs
+    if not 0 < updates <= len(records) or min(interval, patience, epochs) < 1:
+        raise ValueError("invalid segmenter epoch, evaluation or update budget")
+    for epoch in range(run.epoch + 1, end + 1):
+        if overfit and run.best is not None and run.best[0] >= 0.90:
+            break
+        if run.best_epoch and run.epoch - run.best_epoch >= patience * interval:
+            break
+        model.train()
+        rng = np.random.default_rng([seed, epoch])
+        losses = []
+        skipped = 0
+        for draw, index in enumerate(rng.permutation(len(records))[:updates]):
+            case = load_nodule_record(records[index])
+            if not np.allclose(case["spacing_xyz"], 1.0):
+                raise ValueError("segmenter training expects 1 mm nodule crops")
             image, mask = crop_with_jitter(
                 case["image"], case["mask"], out, jitter, float(case["spacing_xyz"][0]), rng
             )
-            inputs = torch.tensor(window_unit(image, window[0], window[1]))[None, None]
-            target = torch.tensor(np.asarray(mask).astype(np.float32))[None, None]
-            loss = loss_fn(model(inputs), target)
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            opt.step()
-            step += 1
-            last = float(loss.detach())
-        metrics = {"loss": last, "epoch": epoch, "step": step, "recipe": recipe or cfg.get("recipe")}
-        save_checkpoint(directory / "last.pt", model, opt, step, metrics)
-        save_checkpoint(directory / "best.pt", model, None, step, metrics)
-        write_metrics(directory, metrics)
-        sync_epoch("segmenter", run_name, directory)
-    return {"steps": step, "loss": last, "use_offline_aug": use_offline_aug}
+            image, mask = transform(image, mask, epoch, draw)
+            inputs = torch.as_tensor(window_unit(image, *window), device=device)[None, None]
+            target = torch.as_tensor(mask.astype(np.float32), device=device)[None, None]
+            with torch.autocast(device.type, enabled=amp):
+                logits = model(inputs)
+                loss = loss_fn(logits.float(), target)
+            value, applied = update_parameters(loss, opt, scaler, inspect=run.step == 0)
+            if run.step == 0 and applied:
+                print(f"TRAIN_UPDATE segmenter {inputs.device} {tuple(inputs.shape)} "
+                      f"input={inputs.dtype} logits={logits.dtype} amp={amp}", flush=True)
+            run.step += int(applied)
+            skipped += int(not applied)
+            losses.append(value)
+        if skipped == updates:
+            raise RuntimeError("segmenter applied no optimizer updates")
+        metrics = {"loss": float(np.mean(losses)), "epoch_updates": updates - skipped,
+                   "amp_skipped": skipped, "recipe": cfg["recipe"], "offline": cfg["use_offline_aug"]}
+        score = None
+        if epoch % interval == 0 or epoch == epochs:
+            val = evaluate_segmenter(
+                model, "train" if overfit else "val", cases=(load_nodule_record(row) for row in validation),
+                input_size=out, window=window, dice_only=True,
+            )
+            metrics["validation"] = val
+            score = (val["dice"],)
+        run.finish_epoch(epoch, metrics, score)
+    return {**run.metrics, "steps": run.step, "use_offline_aug": cfg["use_offline_aug"]}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -105,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--recipe", default=None)
     parser.add_argument("--use-offline-aug", action="store_true")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--stop-after-epoch", type=int)
     parser.add_argument("--tiny", action="store_true")
     args = parser.parse_args(argv)
     result = train(
@@ -113,6 +154,7 @@ def main(argv: list[str] | None = None) -> int:
         tiny=args.tiny,
         recipe=args.recipe,
         use_offline_aug=args.use_offline_aug,
+        stop_after_epoch=args.stop_after_epoch,
     )
     print(result)
     return 0

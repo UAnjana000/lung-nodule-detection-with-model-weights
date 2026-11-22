@@ -268,12 +268,18 @@ def _load_dicom(path: Path) -> Scan:
 
     spacing_row, spacing_col = (float(v) for v in first.PixelSpacing)
 
-    planes = []
-    for dataset in slices:
+    array = np.empty((len(slices), int(first.Rows), int(first.Columns)), dtype=np.int16)
+    for index, dataset in enumerate(slices):
+        if (
+            int(dataset.Rows) != int(first.Rows) or int(dataset.Columns) != int(first.Columns)
+            or str(dataset.get("SeriesInstanceUID", "")) != str(first.get("SeriesInstanceUID", ""))
+            or not np.allclose(np.asarray(dataset.ImageOrientationPatient, dtype=float), orientation)
+            or not np.allclose(np.asarray(dataset.PixelSpacing, dtype=float), (spacing_row, spacing_col))
+        ):
+            raise BadGeometry("DICOM slices do not share a series and in-plane geometry")
         slope = float(getattr(dataset, "RescaleSlope", 1.0) or 1.0)
         intercept = float(getattr(dataset, "RescaleIntercept", 0.0) or 0.0)
-        planes.append(dataset.pixel_array.astype(np.float64) * slope + intercept)
-    array = np.rint(np.stack(planes, axis=0)).astype(np.int16)
+        array[index] = np.rint(dataset.pixel_array.astype(np.float64) * slope + intercept).astype(np.int16)
 
     meta: dict = {}
     for attribute, key in META_TAGS.items():
@@ -302,20 +308,20 @@ def _dicom_slices(path: Path) -> list:
     import pydicom
 
     if path.is_file() and path.suffix.lower() in ZIP_SUFFIXES:
-        blobs = _zip_payloads(path)
+        sources = (io.BytesIO(blob) for blob in _zip_payloads(path))
     elif path.is_file():
-        blobs = [path.read_bytes()]
+        sources = (path,)
     else:
-        blobs = [
-            p.read_bytes()
+        sources = (
+            p
             for p in sorted(path.rglob("*"))
             if p.is_file() and not p.name.startswith(".") and _is_dicom_candidate(p)
-        ]
+        )
 
     datasets = []
-    for blob in blobs:
+    for source in sources:
         try:
-            dataset = pydicom.dcmread(io.BytesIO(blob), force=True)
+            dataset = pydicom.dcmread(source, force=True)
         except Exception:  # noqa: BLE001 - one bad file must not abort the series
             continue
         if "PixelData" not in dataset:

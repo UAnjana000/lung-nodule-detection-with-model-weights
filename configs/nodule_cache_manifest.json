@@ -1,0 +1,124 @@
+{
+  "nodules": {
+    "drive": "gdrive:lungscope/caches/nodules/shards",
+    "shards": {
+      "shard_000.tar": {
+        "bytes": 520980480,
+        "sha256": "d1bf4ba942c6015ca0310cb7943339b186c68fdd7a122bdcac590e2c28b07750"
+      },
+      "shard_001.tar": {
+        "bytes": 517488640,
+        "sha256": "c345c0f94fe2525c330b5cd58a7452127cabd5140e380f4f072a664254800356"
+      },
+      "shard_002.tar": {
+        "bytes": 527667200,
+        "sha256": "c853f2ac214bca5212ae4873f30dadbb123514393d9ac661381d2b3669a0714d"
+      },
+      "shard_003.tar": {
+        "bytes": 518922240,
+        "sha256": "6c8b5596b6e4fdf0bd23e31ecbf662748677ffb701e31e47812d25f4ad6acbc9"
+      },
+      "shard_004.tar": {
+        "bytes": 517918720,
+        "sha256": "80ae269c2c35d930238e4f37a2c87bcb1a6c4fcf29b7a5dbd2bdaa998c2f27f4"
+      },
+      "shard_005.tar": {
+        "bytes": 530554880,
+        "sha256": "842bc1b0668afb8394aedf74d223278e68b3800038bdeaf65ac6abb2d7adae55"
+      },
+      "shard_006.tar": {
+        "bytes": 518737920,
+        "sha256": "cf264bf1c2ce5056a4ec11ab958e4baee0fc94cf41236a2ba40c8dce0f4c5025"
+      },
+      "shard_007.tar": {
+        "bytes": 521021440,
+        "sha256": "108128e9799c6bcbd86d7e90d76e1150f11a135c5b466c8e023888ca26e7c282"
+      },
+      "shard_008.tar": {
+        "bytes": 514856960,
+        "sha256": "99cf5d13854a96757e630366eacbfc847d83e0498c588b158bec28b300eaafb9"
+      },
+      "shard_009.tar": {
+        "bytes": 507535360,
+        "sha256": "ebe0f63bf7c931e2a2dadf3a50be7956e4c04a3ed644e5bc3b5065706600fe09"
+      },
+      "shard_010.tar": {
+        "bytes": 517099520,
+        "sha256": "a52662efa395e3ce3b5d54f939392e194840dfd0ff62126c1247a08fe1b0023a"
+      },
+      "shard_011.tar": {
+        "bytes": 484341760,
+        "sha256": "1fb14136e81fc56e7d6b1908463277c9e77729ab98f02331bb81a171a95633b4"
+      }
+    }
+  },
+  "augmented": {
+    "drive": "gdrive:lungscope/caches/augmented_mix/shards",
+    "shards": {
+      "shard_000.tar": {
+        "bytes": 1340344320,
+        "sha256": "2062ce46fda870cc66fd9a210830c1f83fef4aa728d383d8f66c2f384acde46c"
+      },
+      "shard_001.tar": {
+        "bytes": 1327769600,
+        "sha256": "0915168a4bc6024766d22691b51af827b1171860c746e9d8454fc203d05f3c3e"
+      },
+      "shard_002.tar": {
+        "bytes": 1307975680,
+        "sha256": "f6a3e4f3e1a1e59bd1ea1efb46300a62b860f0287a66e6b4b64185e815c08cfe"
+      },
+      "shard_003.tar": {
+        "bytes": 1335644160,
+        "sha256": "7b1a12555bf1d18bc5296c31dbf208111402c63d4907dcb0068903c1bcca482e"
+      },
+      "shard_004.tar": {
+        "bytes": 1310484480,
+        "sha256": "0c3858dd261ed06d847564d388f3dcfbfdd34ff68dd1a867318ba6bdfabd68df"
+      },
+      "shard_005.tar": {
+        "bytes": 1300664320,
+        "sha256": "b6788d403a706aa2cb04347396b9107344e4ed441c3b5397c037e2ca93b24be7"
+      },
+      "shard_006.tar": {
+        "bytes": 1319055360,
+        "sha256": "130c3bf2435ccfb90201009814c5c694a222d79228311d18de1ad56a236385b5"
+      },
+      "shard_007.tar": {
+        "bytes": 1363763200,
+        "sha256": "1d8f93e6876fe556f1b7066de7233c64c076c068fd05c0e498da96ff253934ff"
+      },
+      "shard_008.tar": {
+        "bytes": 1319137280,
+        "sha256": "6ecf9fdad95966fa52204874f3f3b38b0294a6de17433625049acf4a2fc1dd1b"
+      },
+      "shard_009.tar": {
+        "bytes": 1329848320,
+        "sha256": "db45084855280451ccd3bd47277241e898c66e74c3e0aeb939e4b1ae494acefc"
+      },
+      "shard_010.tar": {
+        "bytes": 1308313600,
+        "sha256": "4f3253f4b28cad241124f4c6e712b49a7fc2996fede9cf282a20481b7f246ad7"
+      },
+      "shard_011.tar": {
+        "bytes": 1321922560,
+        "sha256": "861db8e413b7534ec87231d2b090ab7babfbd60e82a73e95302e435a0c76ab88"
+      },
+      "shard_012.tar": {
+        "bytes": 1316679680,
+        "sha256": "3304e0c7558d2f6e54e9b2a656ca7c11b235c77092c20d96a84e6464b9561dbe"
+      },
+      "shard_013.tar": {
+        "bytes": 1318225920,
+        "sha256": "4c9e1ebda856877d7b8603c2f14b37c9fc6773c5a706b02d4819c11003309413"
+      },
+      "shard_014.tar": {
+        "bytes": 1303777280,
+        "sha256": "da85a4b2762f9b37e128f0ee72eed8ff376bad18567f9e12dc362f8cd9db38a2"
+      },
+      "shard_015.tar": {
+        "bytes": 1059031040,
+        "sha256": "666187c7bb3d74d68e1566e79c164c828dff1a1244d7c39acf37c4e80d40321d"
+      }
+    }
+  }
+}

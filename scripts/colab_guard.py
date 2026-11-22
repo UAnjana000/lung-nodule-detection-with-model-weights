@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import math
 import os
 import shlex
 import shutil
@@ -29,6 +30,7 @@ import tarfile
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -54,6 +56,7 @@ SKIP_NAMES = {
     "rclone.conf",
     "colab_token.txt",
     "gdrive_client.txt",
+    "LUNGSCOPE_GOAL.txt",
 }
 SKIP_SUFFIXES = {
     ".dcm",
@@ -127,7 +130,7 @@ def _run_capture(argv: list[str], timeout: int = 600, check: bool = True) -> tup
 
 
 def usage_text() -> str:
-    _, out, _ = _run_capture(_colab_argv(None, "usage"), timeout=120)
+    _, out, _ = _run_capture(_colab_argv(None, "usage"), timeout=25)
     return out.strip()
 
 
@@ -158,7 +161,7 @@ def unassign_endpoint(endpoint: str) -> None:
                 if res.stdout.strip():
                     print(res.stdout.strip(), file=sys.stderr)
                 return
-        except FileNotFoundError:
+        except (FileNotFoundError, subprocess.TimeoutExpired):
             continue
 
 
@@ -250,7 +253,19 @@ def create_session(session_name: str, gpu: str | None, high_mem: bool) -> tuple[
         args.extend(["--gpu", gpu])
     if high_mem:
         args.append("--high-mem")
-    _, out, err = _run_capture(_colab_argv(state_file, *args), timeout=600, check=True)
+    if state_file.exists():
+        raise ColabGuardError(f"session state already exists for {session_name}")
+    try:
+        _, out, err = _run_capture(_colab_argv(state_file, *args), timeout=180, check=True)
+    except BaseException:
+        endpoint = _read_endpoint(state_file, session_name)
+        if endpoint:
+            stop_session(session_name, state_file, endpoint)
+        else:
+            print(f"[colab_guard] allocation outcome uncertain for {session_name}", file=sys.stderr)
+            print(sessions_text(), file=sys.stderr)
+            print(usage_text(), file=sys.stderr)
+        raise
     endpoint = _read_endpoint(state_file, session_name)
     hw = f"GPU:{gpu.upper()}" if gpu else ("CPU-HighMem" if high_mem else "CPU")
     print(f"[colab_guard] allocated session={session_name} endpoint={endpoint} hw={hw}", file=sys.stderr)
@@ -266,6 +281,12 @@ def stop_session(session_name: str, state_file: Path, endpoint: str = "") -> Non
     _run_capture(_colab_argv(state_file, "stop", "-s", session_name), timeout=180, check=False)
     if ep:
         unassign_endpoint(ep)
+    assignments = sessions_text()
+    print(assignments, file=sys.stderr)
+    if not assignments or (ep and ep in assignments):
+        raise ColabGuardError(f"could not verify release of session {session_name}")
+    if not ep and "No active sessions found on server" not in assignments:
+        raise ColabGuardError(f"could not identify the assignment for {session_name}")
     try:
         state_file.unlink(missing_ok=True)
     except OSError:
@@ -273,8 +294,29 @@ def stop_session(session_name: str, state_file: Path, endpoint: str = "") -> Non
     print(f"[colab_guard] stopped session={session_name} endpoint={ep}", file=sys.stderr)
 
 
-def _exec_python_file(state_file: Path, session_name: str, py_file: Path, timeout_sec: int = 0) -> int:
-    """Stream `colab exec -s <name> --timeout 0 -f <py_file>` live and parse marker exit code."""
+@contextmanager
+def keep_workstation_awake():
+    """Keep Windows idle sleep from stopping the local supervisor during owned billing."""
+    if os.name != "nt":
+        yield
+        return
+    import ctypes
+
+    execution_state = ctypes.windll.kernel32.SetThreadExecutionState
+    execution_state.argtypes = [ctypes.c_uint]
+    execution_state.restype = ctypes.c_uint
+    continuous = 0x80000000
+    system_required = 0x00000001
+    if not execution_state(continuous | system_required):
+        raise ColabGuardError("could not acquire a Windows stay-awake request for the supervisor")
+    try:
+        yield
+    finally:
+        execution_state(continuous)
+
+
+def _exec_python_file(state_file: Path, session_name: str, py_file: Path, timeout_sec: int = 120) -> int:
+    """Execute a short control command with both CLI and subprocess deadlines."""
     argv = _colab_argv(
         state_file,
         "exec",
@@ -285,18 +327,9 @@ def _exec_python_file(state_file: Path, session_name: str, py_file: Path, timeou
         "-f",
         str(py_file),
     )
-    proc = subprocess.Popen(  # noqa: S603
-        argv,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-    )
+    rc, out, err = _run_capture(argv, timeout=timeout_sec + 10, check=False)
     marker_code: int | None = None
-    assert proc.stdout is not None
-    for line in proc.stdout:
+    for line in (out + err).splitlines(keepends=True):
         if line.startswith("__COLAB_GUARD_EXIT__="):
             try:
                 marker_code = int(line.strip().split("=", 1)[1])
@@ -305,7 +338,6 @@ def _exec_python_file(state_file: Path, session_name: str, py_file: Path, timeou
         else:
             sys.stdout.write(line)
             sys.stdout.flush()
-    rc = proc.wait()
     if marker_code is not None:
         return marker_code
     return rc
@@ -381,7 +413,7 @@ print("__COLAB_GUARD_EXIT__=0")
         setup_path = Path(setup_py)
         try:
             setup_path.write_text(setup_code, encoding="utf-8")
-            rc = _exec_python_file(state_file, session_name, setup_path, timeout_sec=0)
+            rc = _exec_python_file(state_file, session_name, setup_path, timeout_sec=90)
             if rc != 0:
                 raise ColabGuardError(f"remote setup failed with code {rc}")
         finally:
@@ -418,6 +450,7 @@ def classify_remote_failure(text: str) -> str:
         "checkpoint rejected",
         "invalid annotation",
         "keyerror",
+        "valueerror",
         "assertionerror",
         "typeerror",
         "runtimeerror",
@@ -462,13 +495,13 @@ def validate_recovery_policy(
             "--keep would leave the VM billing after the training process exits. "
             f"Use --grace-seconds, at most {int(MAX_GRACE_SECONDS)}, then the VM stops."
         )
-    if grace_seconds < 0 or grace_seconds > MAX_GRACE_SECONDS:
+    if not math.isfinite(grace_seconds) or not 0 <= grace_seconds <= MAX_GRACE_SECONDS:
         raise RecoveryPolicyError(
             f"--grace-seconds must be between 0 and {int(MAX_GRACE_SECONDS)}; got {grace_seconds}"
         )
-    if max_runtime_seconds < 0:
+    if not math.isfinite(max_runtime_seconds) or max_runtime_seconds < 0:
         raise RecoveryPolicyError(f"--max-runtime-seconds must be >= 0; got {max_runtime_seconds}")
-    if max_units < 0:
+    if not math.isfinite(max_units) or max_units < 0:
         raise RecoveryPolicyError(f"--max-units must be >= 0; got {max_units}")
     if retry_transient < 0 or retry_transient > MAX_TRANSIENT_RETRIES:
         raise RecoveryPolicyError(
@@ -490,15 +523,15 @@ def parse_balance(text: str) -> float | None:
 
 
 def spend_exceeded(start: float | None, now: float | None, max_units: float) -> bool:
-    """True once the balance has fallen by more than ``max_units``."""
+    """Check the spend limit at the billing meter's displayed precision."""
     if max_units <= 0 or start is None or now is None:
         return False
-    return (start - now) > max_units
+    return round(start - now, 2) >= max_units
 
 
 def runtime_exceeded(elapsed: float, max_runtime_seconds: float) -> bool:
     """True once the training process has run longer than its own limit."""
-    return max_runtime_seconds > 0 and elapsed > max_runtime_seconds
+    return max_runtime_seconds > 0 and elapsed >= max_runtime_seconds
 
 
 def persist_failure_log(text: str, dest: Path) -> Path:
@@ -551,13 +584,13 @@ def _copy_log_remote(remote: str, text: str, local: Path | None = None) -> None:
         path = Path(temporary)
         path.write_text(text, encoding="utf-8")
     try:
-        proc = subprocess.run(
+        rc, _, _ = _run_capture(
             ["rclone", "copyto", str(path), remote, "--retries", "1", "--tpslimit", "2"],
-            capture_output=True,
-            text=True,
+            timeout=30,
+            check=False,
         )
-        if proc.returncode != 0:
-            print(f"[colab_guard] log copy failed with code {proc.returncode}", file=sys.stderr)
+        if rc != 0:
+            print(f"[colab_guard] log copy failed with code {rc}", file=sys.stderr)
     finally:
         if temporary is not None:
             Path(temporary).unlink(missing_ok=True)
@@ -590,32 +623,66 @@ def run_remote_shell(
     log_file = f"/tmp/_ls_job_{job_id}.log"
     rc_file = f"/tmp/_ls_job_{job_id}.rc"
     pid_file = f"/tmp/_ls_job_{job_id}.pid"
-    sh_file = f"/tmp/_ls_job_{job_id}.sh"
 
-    launch_code = f"""
-import subprocess
+    def check_limits(started: float, *, check_spend: bool) -> tuple[int, str]:
+        if runtime_exceeded(time.monotonic() - started, max_runtime_seconds):
+            return 124, "runtime limit reached"
+        if check_spend and max_units > 0:
+            try:
+                balance = parse_balance(usage_text())
+            except ColabGuardError:
+                balance = None
+            if start_balance is None or balance is None:
+                return 76, "compute balance unavailable"
+            if spend_exceeded(start_balance, balance, max_units):
+                return 76, "spend limit reached"
+        return 0, ""
+
+    started = time.monotonic()
+    rc, reason = check_limits(started, check_spend=True)
+    if rc:
+        print(f"[colab_guard] {reason} before remote launch", file=sys.stderr)
+        return rc
+    supervisor = f"""
+import os, signal, subprocess
 from pathlib import Path
 
-sh = Path({sh_file!r})
-sh.write_text(
-    "#!/usr/bin/env bash\\n"
-    "cd /content/lungscope\\n"
-    + {shell_command!r} + "\\n"
-    "rc=$?\\n"
-    f"echo $rc > {rc_file}\\n"
-    "exit $rc\\n",
-    encoding="utf-8",
+proc = subprocess.Popen(
+    ["bash", "-c", {shell_command!r}],
+    cwd="/content/lungscope",
+    start_new_session=True,
 )
-sh.chmod(0o755)
+Path({pid_file!r}).write_text(str(proc.pid), encoding="utf-8")
+try:
+    rc = proc.wait(timeout={max_runtime_seconds or None!r})
+except subprocess.TimeoutExpired:
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            break
+        if sig == signal.SIGTERM:
+            import time
+            time.sleep(15)
+    proc.wait()
+    rc = 124
+Path({pid_file!r}).unlink(missing_ok=True)
+target = Path({rc_file!r})
+temp = target.with_suffix(".tmp")
+temp.write_text(str(rc), encoding="utf-8")
+temp.replace(target)
+"""
+    launch_code = f"""
+import subprocess, sys
+
 with open({log_file!r}, "wb") as out:
-    proc = subprocess.Popen(
-        ["bash", str(sh)],
+    subprocess.Popen(
+        [sys.executable, "-c", {supervisor!r}],
         stdin=subprocess.DEVNULL,
         stdout=out,
         stderr=subprocess.STDOUT,
         start_new_session=True,
     )
-Path({pid_file!r}).write_text(str(proc.pid), encoding="utf-8")
 print("__COLAB_GUARD_EXIT__=0", flush=True)
 """
     fd, launch_py = tempfile.mkstemp(prefix="colab_launch_", suffix=".py")
@@ -631,13 +698,26 @@ print("__COLAB_GUARD_EXIT__=0", flush=True)
 
     offset = 0
     consecutive_errors = 0
-    started = time.monotonic()
-    last_spend = 0.0
+    last_spend = started
     fd_p, poll_py = tempfile.mkstemp(prefix="colab_poll_", suffix=".py")
     os.close(fd_p)
     poll_path = Path(poll_py)
     try:
         while True:
+            check_spend = time.monotonic() - last_spend >= 60
+            if check_spend:
+                last_spend = time.monotonic()
+            limit_rc, reason = check_limits(started, check_spend=check_spend)
+            if limit_rc:
+                message = f"[colab_guard] {reason}; stopping remote command"
+                print(message, file=sys.stderr)
+                if log_sink is not None:
+                    log_sink.append(f"\n{message}\n")
+                try:
+                    _signal_remote_training(state_file, session_name, pid_file)
+                except Exception as exc:
+                    print(f"[colab_guard] training signal failed: {exc}", file=sys.stderr)
+                return limit_rc
             poll_code = f"""
 import base64, json
 from pathlib import Path
@@ -670,9 +750,11 @@ print("__POLL_JSON__=" + json.dumps(payload), flush=True)
 """
             poll_path.write_text(poll_code, encoding="utf-8")
             argv = _colab_argv(
-                state_file, "exec", "-s", session_name, "--timeout", "120", "-f", str(poll_path)
+                state_file, "exec", "-s", session_name, "--timeout", "20", "-f", str(poll_path)
             )
-            code, out, err = _run_capture(argv, timeout=180, check=False)
+            remaining = max_runtime_seconds - (time.monotonic() - started)
+            poll_timeout = min(25.0, max(0.1, remaining)) if max_runtime_seconds else 25
+            code, out, err = _run_capture(argv, timeout=poll_timeout, check=False)
             parsed = None
             for line in (out or "").splitlines():
                 if line.startswith("__POLL_JSON__="):
@@ -684,12 +766,12 @@ print("__POLL_JSON__=" + json.dumps(payload), flush=True)
                 consecutive_errors += 1
                 detail = (err or out or "").strip()[-300:]
                 print(
-                    f"[colab_guard] poll warning ({consecutive_errors}/6): code={code} {detail}",
+                    f"[colab_guard] poll warning ({consecutive_errors}/30): code={code} {detail}",
                     file=sys.stderr,
                 )
-                if consecutive_errors >= 6:
-                    raise ColabGuardError(f"lost contact with session {session_name} after 6 retries")
-                time.sleep(min(30.0, poll_sec * consecutive_errors))
+                if consecutive_errors >= 30:
+                    raise ColabGuardError(f"lost contact with session {session_name} after 30 retries")
+                time.sleep(min(5.0, poll_sec, max(0.0, remaining)) if max_runtime_seconds else min(5.0, poll_sec))
                 continue
 
             consecutive_errors = 0
@@ -709,39 +791,9 @@ print("__POLL_JSON__=" + json.dumps(payload), flush=True)
             if parsed["rc"] is not None:
                 return int(parsed["rc"])
 
-            elapsed = time.monotonic() - started
-            if runtime_exceeded(elapsed, max_runtime_seconds):
-                print(
-                    f"[colab_guard] training runtime {elapsed:.0f}s exceeded {max_runtime_seconds:.0f}s; "
-                    "stopping the training process",
-                    file=sys.stderr,
-                )
-                try:
-                    _signal_remote_training(state_file, session_name, pid_file)
-                except Exception as exc:
-                    print(f"[colab_guard] training kill failed: {exc}", file=sys.stderr)
-                if log_sink is not None:
-                    log_sink.append(f"\n[colab_guard] training runtime exceeded {max_runtime_seconds:.0f}s\n")
-                return 124
-            if max_units > 0 and (time.monotonic() - last_spend) >= 60:
-                last_spend = time.monotonic()
-                current = parse_balance(usage_text())
-                if spend_exceeded(start_balance, current, max_units):
-                    print(
-                        "[colab_guard] spend limit exceeded; stopping the training process",
-                        file=sys.stderr,
-                    )
-                    try:
-                        _signal_remote_training(state_file, session_name, pid_file)
-                    except Exception as exc:
-                        print(f"[colab_guard] training kill failed: {exc}", file=sys.stderr)
-                    if log_sink is not None:
-                        log_sink.append("\n[colab_guard] spend limit exceeded\n")
-                    return 76
-
             # If chunk hit 512 KB cap, drain immediately without sleeping
             if len(raw_bytes) < 512 * 1024:
-                time.sleep(poll_sec)
+                time.sleep(min(poll_sec, max(0.0, remaining)) if max_runtime_seconds else poll_sec)
     finally:
         poll_path.unlink(missing_ok=True)
 
@@ -752,12 +804,18 @@ def _with_stop(
     high_mem: bool,
     keep: bool,
     body,
+    *,
+    require_balance: bool = False,
 ) -> int:
-    print(f"[colab_guard] start usage:\n{usage_text()}", file=sys.stderr)
+    start_usage = usage_text()
+    start_balance = parse_balance(start_usage)
+    if require_balance and start_balance is None:
+        raise ColabGuardError("compute balance unavailable before allocation")
+    print(f"[colab_guard] start usage:\n{start_usage}", file=sys.stderr)
     t0 = time.monotonic()
     state_file, endpoint = create_session(session_name, gpu=gpu, high_mem=high_mem)
     try:
-        return body(state_file, session_name)
+        return body(state_file, session_name, start_balance)
     finally:
         elapsed = time.monotonic() - t0
         if keep:
@@ -767,11 +825,13 @@ def _with_stop(
                 file=sys.stderr,
             )
         else:
-            stop_session(session_name, state_file, endpoint=endpoint)
-            print(
-                f"[colab_guard] elapsed={elapsed:.1f}s end usage:\n{usage_text()}",
-                file=sys.stderr,
-            )
+            try:
+                stop_session(session_name, state_file, endpoint=endpoint)
+            finally:
+                end_usage = usage_text()
+                print(f"[colab_guard] elapsed={elapsed:.1f}s end usage:\n{end_usage}", file=sys.stderr)
+                if require_balance and parse_balance(end_usage) is None:
+                    raise ColabGuardError("ending compute balance unavailable")
 
 
 def _default_name(prefix: str) -> str:
@@ -859,14 +919,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             name = args.session or _default_name("ls-exec")
 
-            def body(sf: Path, sname: str) -> int:
+            def body(sf: Path, sname: str, start_balance: float | None) -> int:
                 sync_and_prepare(
                     sf,
                     sname,
                     sync_repo=not args.no_sync,
                     upload_rclone=not args.no_rclone,
                 )
-                start_balance = parse_balance(usage_text()) if args.max_units else None
                 attempt = 0
                 while True:
                     sink: list[str] = []
@@ -909,12 +968,13 @@ def main(argv: list[str] | None = None) -> int:
                         time.sleep(args.grace_seconds)
                     return rc
 
-            return _with_stop(name, args.gpu, args.high_mem, False, body)
+            with keep_workstation_awake():
+                return _with_stop(name, args.gpu, args.high_mem, False, body, require_balance=args.max_units > 0)
 
         if args.command == "gate":
             name = _default_name(f"ls-gate{int(args.step):02d}")
 
-            def body(sf: Path, sname: str) -> int:
+            def body(sf: Path, sname: str, _start_balance: float | None) -> int:
                 sync_and_prepare(sf, sname)
                 cmd = f"bash scripts/colab_gate.sh {shlex.quote(str(args.step))}"
                 if args.setup:
@@ -927,7 +987,7 @@ def main(argv: list[str] | None = None) -> int:
             name = _default_name("ls-job")
             extra = [a for a in args.args if a != "--"]
 
-            def body(sf: Path, sname: str) -> int:
+            def body(sf: Path, sname: str, _start_balance: float | None) -> int:
                 sync_and_prepare(sf, sname)
                 extra_q = " ".join(shlex.quote(a) for a in extra)
                 cmd = f"bash scripts/colab_job.sh {shlex.quote(args.module)} {extra_q}".strip()

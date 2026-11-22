@@ -16,3 +16,4 @@ Revisit these after the primary pipeline, in order of effect on correctness and 
 - **Downstream:** detector training and later models can proceed. Published-detector claims, phantom `load_weights` equality, and the step 13 phantom position gate (2 mm) still depend on this.
 - **Why deferred:** one more identical forward will miss by the same 4.88 mm. GPU time goes to training instead.
 - **Revisit when:** the primary train/val path has a checkpoint, or before any clinical-reliability claim. Do not mark the 3 mm criterion passed unless a new run measures both required spheres inside 3 mm.
+- **2026-11-22 comparison:** The archived baseline reproduced 2.7169 and 4.8751 mm, and preserved epoch 3 measured 2.1760 and 1.4102 mm. Drive `runs/detector/epoch03-comparison-v1/phantom.json`, SHA-256 `a0356b9a0f6169d67cd2856b688f19d28d1d659012fd37d7d9f7f9e08e77c5d6`. The selected detector is still pending the matched validation.

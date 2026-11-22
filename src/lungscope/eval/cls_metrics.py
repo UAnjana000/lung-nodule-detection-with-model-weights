@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import torch
-from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_score, roc_auc_score
+from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_score, roc_auc_score, roc_curve
 
 from lungscope.models.classifier import split_outputs
 from lungscope.train.classifier import encode_batch
@@ -12,7 +12,7 @@ from lungscope.train.classifier import encode_batch
 CLASS_NAMES = ("ggo", "part_solid", "solid")
 
 
-def summarize(logits: torch.Tensor, solidity, calcification, *, threshold: float = 0.5) -> dict:
+def summarize(logits: torch.Tensor, solidity, calcification, *, threshold: float | None = 0.5) -> dict:
     """Metrics for one already-computed batch of logits. Missing labels are dropped."""
     sol_idx, sol_keep = encode_batch(solidity, "solidity", logits.shape[0])
     calc_idx, calc_keep = encode_batch(calcification, "calcification", logits.shape[0])
@@ -28,7 +28,11 @@ def summarize(logits: torch.Tensor, solidity, calcification, *, threshold: float
         "calc_auroc": None,
         "calc_sensitivity": None,
         "calc_specificity": None,
+        "calc_accuracy": None,
         "calibration_error": None,
+        "n_solidity": int(sol_keep.sum()),
+        "n_calcification": int(calc_keep.sum()),
+        "calc_threshold": threshold,
     }
     if keep.any():
         y = sol_y[keep]
@@ -47,7 +51,14 @@ def summarize(logits: torch.Tensor, solidity, calcification, *, threshold: float
         p_calc = calc_prob.detach().cpu().numpy()[calc_keep_np]
         if len(set(y_calc.tolist())) > 1:
             result["calc_auroc"] = float(roc_auc_score(y_calc, p_calc))
+            if threshold is None:
+                fpr, tpr, thresholds = roc_curve(y_calc, p_calc, drop_intermediate=False)
+                valid = np.flatnonzero(np.isfinite(thresholds))
+                threshold = float(thresholds[valid[np.argmax((tpr - fpr)[valid])]])
+        threshold = 0.5 if threshold is None else threshold
+        result["calc_threshold"] = threshold
         pred_c = (p_calc >= threshold).astype(int)
+        result["calc_accuracy"] = float((pred_c == y_calc).mean())
         positives = y_calc == 1
         negatives = ~positives
         if positives.any():
@@ -70,26 +81,29 @@ def _ece(y: np.ndarray, p: np.ndarray, bins: int = 10) -> float:
     return float(error)
 
 
-def evaluate_classifier(model, split: str, *, batches: list[dict] | None = None, threshold: float = 0.5) -> dict:
+def evaluate_classifier(model, split: str, *, batches=None, threshold: float | None = 0.5) -> dict:
     """Run ``model`` on one split, or on ``batches`` of ``image``, ``solidity``, ``calcification``."""
     if split not in {"train", "val"}:
         raise ValueError("classifier evaluation does not read the test split")
-    rows = list(batches) if batches is not None else list(_iter_classifier_batches(split))
-    if not rows:
-        raise RuntimeError(f"no classifier cases for split {split!r}")
+    if threshold is None and split != "val":
+        raise ValueError("fit the calcification threshold on validation only")
+    rows = batches if batches is not None else _iter_classifier_batches(split)
     model.eval()
+    device = next(model.parameters(), torch.empty(0)).device
     chunks = []
     sol_all = []
     calc_all = []
     with torch.no_grad():
         for batch in rows:
-            image = torch.as_tensor(batch["image"], dtype=torch.float32)
+            image = torch.as_tensor(batch["image"], dtype=torch.float32, device=device)
             if image.ndim == 4:
                 image = image.unsqueeze(0)
             logits = model(image)
             chunks.append(logits.cpu())
             sol_all.extend(_as_list(batch["solidity"]))
             calc_all.extend(_as_list(batch["calcification"]))
+    if not chunks:
+        raise RuntimeError(f"no classifier cases for split {split!r}")
     return summarize(torch.cat(chunks, dim=0), sol_all, calc_all, threshold=threshold)
 
 

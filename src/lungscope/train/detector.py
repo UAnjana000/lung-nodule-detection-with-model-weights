@@ -11,7 +11,10 @@ Nodules marked by only 1–2 readers are not used as positive targets.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.metadata
 import json
+from itertools import product
 from pathlib import Path
 
 import numpy as np
@@ -19,16 +22,14 @@ import torch
 
 from monai.apps.detection.utils.detector_utils import check_input_images
 
+from lungscope.data.detector_shards import sha256_file
 from lungscope.eval.froc import ras_point_to_lps
 from lungscope.models.detector import build_detector, detection_loss
 from lungscope.train.common import (
-    load_verified_checkpoint,
+    EpochRun,
     load_yaml,
-    restore_run,
-    run_dir,
-    save_checkpoint,
-    sync_epoch,
-    write_metrics,
+    seed_training,
+    training_device,
 )
 
 # A cropped box is kept only when every clipped edge is at least this many voxels and the
@@ -81,7 +82,7 @@ def _tiny_steps(steps: int) -> list[float]:
     return losses
 
 
-def iter_detector_series(cache_dir: Path, *, split: str = "train"):
+def iter_detector_series(cache_dir: Path, *, split: str = "train", records=None, include_negatives=False):
     """Yield windowed RAS volumes for one split.
 
     The default is ``train``. Validation and test series are not training steps.
@@ -93,16 +94,9 @@ def iter_detector_series(cache_dir: Path, *, split: str = "train"):
     """
     import nibabel as nib
 
-    for boxes_path in sorted(cache_dir.glob("*.boxes.json")):
-        meta = json.loads(boxes_path.read_text(encoding="utf-8"))
-        if str(meta.get("split")) != str(split):
-            continue
-        image_path = boxes_path.with_name(boxes_path.name.replace(".boxes.json", ".nii.gz"))
-        if not image_path.is_file():
-            continue
-        array = np.asarray(nib.load(str(image_path)).dataobj, dtype=np.float32)
-        lo, hi = meta.get("window", [-1024.0, 300.0])
-        scaled = _window_unit(array, float(lo), float(hi))
+    if records is None:
+        records = detection_records(cache_dir, split)
+    for image_path, meta in records:
         corners = []
         boxes_cccwhd = []
         centres_lps = []
@@ -113,8 +107,12 @@ def iter_detector_series(cache_dir: Path, *, split: str = "train"):
             corners.append(cccwhd_to_corners(box["box"]))
             if "center_xyz_mm_ras" in box:
                 centres_lps.append(ras_point_to_lps(box["center_xyz_mm_ras"]).tolist())
-        if not corners:
+        negative = not meta.get("boxes")
+        if not corners and not (include_negatives and negative):
             continue
+        array = np.asarray(nib.load(str(image_path)).dataobj, dtype=np.float32)
+        lo, hi = meta.get("window", [-1024.0, 300.0])
+        scaled = _window_unit(array, float(lo), float(hi))
         yield {
             "series_uid": meta["series_uid"],
             "split": str(split),
@@ -122,7 +120,30 @@ def iter_detector_series(cache_dir: Path, *, split: str = "train"):
             "boxes": corners,
             "boxes_cccwhd": boxes_cccwhd,
             "centres_lps": centres_lps,
+            "negative": negative,
+            "window": (float(lo), float(hi)),
         }
+
+
+def detection_records(cache_dir: Path, split: str):
+    from lungscope.data.splits import load_split
+
+    if split not in {"train", "val"}:
+        raise ValueError("detector training and selection support train and validation")
+    patients = set(load_split(split)["patient_id"].astype(str))
+    seen = set()
+    for path in sorted(Path(cache_dir).glob("*.boxes.json")):
+        meta = json.loads(path.read_bytes())
+        if meta.get("split") != split:
+            continue
+        uid = meta["series_uid"]
+        image_path = path.with_name(f"{uid}.nii.gz")
+        if path.name != f"{uid}.boxes.json" or uid in seen or not image_path.is_file():
+            raise ValueError(f"incomplete or inconsistent detector entry: {path}")
+        if "patient_id" in meta and str(meta["patient_id"]) not in patients:
+            raise ValueError(f"detector entry outside the frozen {split} split: {path}")
+        seen.add(uid)
+        yield image_path, meta
 
 
 class DetectorShapeError(ValueError):
@@ -212,7 +233,7 @@ def _crop_patch(array: np.ndarray, center_xyz, size_xyz) -> tuple[np.ndarray, li
         starts.append(start)
         slices.append(slice(start, end))
         pads.append((0, length - (end - start)))
-    patch = np.asarray(array[tuple(slices)], dtype=np.float32)
+    patch = np.array(array[tuple(slices)], dtype=np.float32, copy=True, order="C")
     if any(pad[1] for pad in pads):
         patch = np.pad(patch, pads)
     return patch, starts
@@ -300,7 +321,7 @@ def _class_labels(labels, n_boxes: int, keep: list[int]) -> torch.Tensor:
     return chosen
 
 
-def _training_example(image, boxes_cccwhd, patch_size, labels=None) -> dict | None:
+def _training_example(image, boxes_cccwhd, patch_size, labels=None, *, allow_negative=False) -> dict | None:
     """Windowed 3D scan plus ``cccwhd`` boxes -> one patch, or None when nothing is kept."""
     array = np.asarray(image)
     if array.ndim != 3:
@@ -309,7 +330,13 @@ def _training_example(image, boxes_cccwhd, patch_size, labels=None) -> dict | No
         )
     boxes = np.asarray(boxes_cccwhd, dtype=np.float64).reshape(-1, 6)
     if boxes.size == 0:
-        return None
+        if not allow_negative:
+            return None
+        patch, origin = _crop_patch(array, (np.asarray(array.shape) - 1) / 2, patch_size)
+        return {
+            "patch": patch, "origin": origin, "boxes": torch.empty((0, 6)),
+            "labels": torch.empty((0,), dtype=torch.long), "keep": [], "dropped": [],
+        }
     patch, origin = _crop_patch(array, boxes[0, :3], patch_size)
     corners = np.stack([cccwhd_to_corners(row) for row in boxes])
     clipped = clip_boxes_to_patch(corners, origin, patch.shape)
@@ -335,9 +362,11 @@ def run_training_step(
     device=None,
     labels=None,
     track_updates: bool = False,
+    allow_negative: bool = False,
+    augment=None,
 ) -> dict:
     """One crop, one prepared tensor, one optimizer step. Empty targets do not step."""
-    example = _training_example(image, boxes_cccwhd, patch_size, labels)
+    example = _training_example(image, boxes_cccwhd, patch_size, labels, allow_negative=allow_negative)
     if example is None:
         return {
             "loss": None,
@@ -349,6 +378,10 @@ def run_training_step(
             "reason": "empty annotations or no box retained the visibility minimum",
             "updated_parameters": 0,
         }
+    if augment is not None:
+        example = augment(example)
+    if not allow_negative and not len(example["boxes"]):
+        return {"skipped": True, "reason": "augmentation moved all boxes outside the patch"}
     tensor = prepare_detector_image(example["patch"], device=device)
     target = {
         "boxes": example["boxes"].to(device=tensor.device),
@@ -394,6 +427,58 @@ def run_training_step(
         "image_shape": tuple(int(v) for v in tensor.shape),
         "origin": [int(v) for v in example["origin"]],
         "updated_parameters": updated,
+    }
+
+
+def augment_detector_patch(example, config, plan, rng, spacing_xyz, window):
+    """Apply an online draw to both a patch and its RAS-voxel boxes."""
+    from scipy.ndimage import affine_transform, gaussian_filter
+
+    from lungscope.augment.online import affine_from_parameters
+
+    patch = example["patch"].transpose(2, 1, 0)
+    boxes = example["boxes"].numpy()
+    selectors = np.array(list(product([0, 1], repeat=3)), dtype=bool)
+    points = np.where(selectors[None], boxes[:, None, 3:], boxes[:, None, :3])[..., ::-1]
+    shape = np.asarray(patch.shape)
+    if "flip" in plan:
+        flip = config.transform("flip")
+        for axis, name in enumerate(("prob_z", "prob_y", "prob_x")):
+            if rng.random() < flip[name]:
+                patch = np.flip(patch, axis)
+                points[..., axis] = shape[axis] - 1 - points[..., axis]
+    draws = {}
+    for name in ("rotation", "zoom", "translation", "noise", "blur", "hu_shift"):
+        params = config.transform(name, config.profile_for("detector"))
+        if name in plan and rng.random() < params["prob"]:
+            draws[name] = params
+    if any(name in draws for name in ("rotation", "zoom", "translation")):
+        degrees = draws.get("rotation", {}).get("max_deg", 0)
+        zoom = draws.get("zoom", {"min": 1.0, "max": 1.0})
+        shift = draws.get("translation", {}).get("max_vox", 0)
+        spacing = np.asarray(spacing_xyz)[::-1]
+        matrix, offset = affine_from_parameters(
+            rng.uniform(-degrees, degrees), rng.uniform(zoom["min"], zoom["max"]),
+            rng.uniform(-shift, shift, size=3) / spacing, (shape - 1) / 2, spacing,
+        )
+        patch = affine_transform(patch, matrix, offset, order=1, prefilter=False)
+        points = (points - offset) @ np.linalg.inv(matrix).T
+    scale = window[1] - window[0]
+    if "noise" in draws:
+        patch = patch + rng.normal(0.0, draws["noise"]["std_hu"] / scale, size=patch.shape)
+    if "blur" in draws:
+        blur = draws["blur"]
+        patch = gaussian_filter(patch, rng.uniform(blur["sigma_vox_min"], blur["sigma_vox_max"]))
+    if "hu_shift" in draws:
+        shift = draws["hu_shift"]["max_hu"]
+        patch = patch + rng.uniform(-shift, shift) / scale
+    transformed = np.concatenate([points.min(1)[:, ::-1], points.max(1)[:, ::-1]], axis=1)
+    clipped = clip_boxes_to_patch(transformed, (0, 0, 0), shape[::-1])
+    return {
+        **example, "patch": np.ascontiguousarray(np.clip(patch.transpose(2, 1, 0), 0, 1), dtype=np.float32),
+        "boxes": clipped["boxes"],
+        "labels": example["labels"][clipped["keep"]],
+        "keep": [example["keep"][index] for index in clipped["keep"]],
     }
 
 
@@ -550,15 +635,25 @@ def train(
     cache_dir: Path | None = None,
     max_steps: int | None = None,
     weights_path: Path | None = None,
+    stop_after_epoch: int | None = None,
 ) -> dict:
     if tiny:
         losses = _tiny_steps(int(cfg.get("tiny_steps", 2)))
         return {"losses": losses, "scale": "reduced"}
 
+    from lungscope.augment import get_augment_config
+    from lungscope.augment.online import transform_plan
     from lungscope.models.detector import load_detector_checkpoint
+    from lungscope.settings import get_settings
 
+    cfg = {"epochs": 1, **cfg}
     patch_size = tuple(int(v) for v in cfg.get("patch_size", (192, 192, 80)))
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    production = _is_production_scale(cfg, patch_size)
+    if production and weights_path is None:
+        weights_path = get_settings().bundles_dir / cfg.get("bundle", "lung_nodule_ct_detection") / "models/model.pt"
+    device = training_device(cfg)
+    seed = int(cfg.get("seed", 17))
+    seed_training(seed)
     model = build_detector(cfg.get("arch_args")).to(device)
     opt = torch.optim.SGD(
         model.network.parameters(),
@@ -566,21 +661,6 @@ def train(
         momentum=0.9,
         weight_decay=float(cfg.get("weight_decay", 3e-5)),
     )
-    run_name = str(cfg.get("run_name", "detector"))
-    directory = run_dir(run_name)
-    start_epoch = 0
-    step = 0
-    resumed = False
-    if resume:
-        restore_run("detector", run_name, directory)
-        if (directory / "last.pt").is_file():
-            blob = load_verified_checkpoint(directory / "last.pt", model.network, opt)
-            start_epoch = int((blob.get("metrics") or {}).get("epoch", -1)) + 1
-            step = int(blob.get("step") or 0)
-            resumed = True
-    if weights_path is not None and not resumed:
-        load_detector_checkpoint(model, torch.load(weights_path, map_location="cpu", weights_only=False))
-        model.to(device)
     if cache_dir is not None:
         source = Path(cache_dir)
     else:
@@ -588,19 +668,48 @@ def train(
 
         source = get_config().cache_dir("detector")
     limit = int(max_steps) if max_steps is not None else int(cfg.get("max_steps") or 0)
-    epochs = int(cfg.get("epochs", 1))
-    epoch = start_epoch - 1
-    model.train()
-    last = None
-    last_cls = None
-    last_reg = None
+    end = int(cfg["epochs"])
+    if stop_after_epoch is not None:
+        end = min(end, stop_after_epoch)
+    records = list(detection_records(source, "train"))
+    if not records:
+        raise RuntimeError("detector training found no cached training series")
+    plan = transform_plan("detector", cfg.get("recipe", "none"))
+    augment_cfg = get_augment_config()
+    data = {
+        "train": [{**meta, "bytes": path.stat().st_size} for path, meta in records],
+        "initial_sha256": sha256_file(weights_path) if weights_path is not None else None,
+        "augment": augment_cfg.raw if plan else None,
+    }
+    if weights_path is not None and not resume:
+        load_detector_checkpoint(model, torch.load(weights_path, map_location="cpu", weights_only=False))
+    corpus = validation_corpus(source) if production else None
+    if corpus is not None:
+        data["validation"] = corpus[1]
+    run = EpochRun("detector", cfg, model.network, opt, data, resume=resume)
+    interval = int(cfg.get("validate_every", 1))
+    patience = int(cfg.get("patience", 2))
+    if min(end, interval, patience) < 1:
+        raise ValueError("invalid detector epoch or evaluation budget")
     image_shape = None
-    saw_series = False
-    stop = False
-    for epoch in range(start_epoch, epochs):
+    for epoch in range(run.epoch + 1, end + 1):
+        if run.best_epoch and run.epoch - run.best_epoch >= patience * interval:
+            break
+        rng = np.random.default_rng([seed, epoch])
         epoch_steps = 0
-        for sample in iter_detector_series(source, split="train"):
-            saw_series = True
+        losses, classifications, regressions = [], [], []
+        complete = True
+        for sample in iter_detector_series(source, records=records, include_negatives=production):
+            if limit and run.step >= limit:
+                complete = False
+                break
+            augmentation = None
+            if plan:
+                def augmentation(example):
+                    return augment_detector_patch(
+                        example, augment_cfg, plan, rng, cfg.get("spacing_xyz", (0.703125, 0.703125, 1.25)),
+                        sample["window"],
+                    )
             stats = run_training_step(
                 model,
                 opt,
@@ -608,50 +717,63 @@ def train(
                 sample["boxes_cccwhd"],
                 patch_size=patch_size,
                 device=device,
+                allow_negative=sample["negative"],
+                track_updates=run.step == 0,
+                augment=augmentation,
             )
             if stats["skipped"]:
                 continue
-            step += 1
+            if run.step == 0:
+                if not stats["updated_parameters"]:
+                    raise RuntimeError("detector backward pass did not change any parameters")
+                print(f"TRAIN_UPDATE detector {device} {stats['image_shape']} "
+                      f"updated={stats['updated_parameters']} recipe={cfg.get('recipe', 'none')}", flush=True)
+            run.step += 1
             epoch_steps += 1
-            last = stats["loss"]
-            last_cls = stats["classification"]
-            last_reg = stats["box_regression"]
+            losses.append(stats["loss"])
+            classifications.append(stats["classification"])
+            regressions.append(stats["box_regression"])
             image_shape = stats["image_shape"]
             if epoch_steps == 1 or epoch_steps % 25 == 0:
                 print(
-                    f"  epoch {epoch + 1}/{epochs} step {epoch_steps} loss={last:.4f}",
+                    f"  epoch {epoch}/{end} step {epoch_steps} loss={stats['loss']:.4f}",
                     flush=True,
                 )
-            if limit and step >= limit:
-                stop = True
-                break
+        if not complete:
+            print(f"STEP_LIMIT {run.step}; mid-epoch training state is transient", flush=True)
+            return {**run.metrics, "steps": run.step, "epochs_completed": run.epoch,
+                    "loss": losses[-1] if losses else run.metrics.get("loss"),
+                    "classification": classifications[-1] if classifications else run.metrics.get("classification"),
+                    "box_regression": regressions[-1] if regressions else run.metrics.get("box_regression"),
+                    "image_shape": image_shape, "scale": "production" if production else "reduced"}
+        if not epoch_steps:
+            raise RuntimeError("detector applied no optimizer updates")
         metrics = {
-            "loss": last,
-            "classification": last_cls,
-            "box_regression": last_reg,
-            "epoch": epoch,
-            "step": step,
+            "loss": float(np.mean(losses)),
+            "classification": float(np.mean(classifications)),
+            "box_regression": float(np.mean(regressions)),
             "epoch_steps": epoch_steps,
         }
-        if last is not None and not np.isfinite(last):
-            raise RuntimeError(f"non-finite detector loss at epoch {epoch}: {last}")
-        save_checkpoint(directory / "last.pt", model.network, opt, step, metrics)
-        save_checkpoint(directory / "best.pt", model.network, None, step, metrics)
-        write_metrics(directory, metrics)
-        sync_epoch("detector", run_name, directory)
-        print(f"EPOCH_DONE {epoch + 1}/{epochs} loss={last} steps={epoch_steps}", flush=True)
-        if stop:
+        score = None
+        if production and (epoch % interval == 0 or epoch == cfg["epochs"]):
+            # Reuse the live network so validation never keeps two detector copies on the device.
+            candidate = run.directory / f"epoch-{epoch:03d}.pt"
+            torch.save(model.network.state_dict(), candidate)
+            result = evaluate_split(
+                source, cfg, candidate, corpus=corpus, live_model=model,
+                prediction_dir=run.directory / "validation",
+            )
+            metrics["validation"] = result
+            score = (result["sensitivity_at_1_fp"],)
+        run.finish_epoch(epoch, metrics, score)
+        if limit and run.step >= limit:
             break
-    if not saw_series and start_epoch < epochs:
-        raise RuntimeError("detector training found no cached training series")
     return {
-        "steps": step,
-        "epochs_completed": epoch + 1 if epochs else 0,
-        "loss": last,
-        "classification": last_cls,
-        "box_regression": last_reg,
+        **run.metrics,
+        "steps": run.step,
+        "epochs_completed": run.epoch,
         "image_shape": image_shape,
-        "scale": "production" if _is_production_scale(cfg, patch_size) else "reduced",
+        "scale": "production" if production else "reduced",
     }
 
 
@@ -680,30 +802,83 @@ def _prediction_centres(detections, affine, series_uid: str) -> list[dict]:
     return rows
 
 
-def evaluate_split(cache_dir: Path, cfg: dict, weights_path: Path, *, split: str = "val") -> dict:
+def evaluate_split(
+    cache_dir: Path,
+    cfg: dict,
+    weights_path: Path,
+    *,
+    split: str = "val",
+    resume_path: Path | None = None,
+    prediction_dir: Path | None = None,
+    on_checkpoint=None,
+    restore_predictions=None,
+    corpus=None,
+    live_model=None,
+) -> dict:
     """FROC for one split. Truths are nodules with at least 3 readers; 1–2 readers are ignores."""
     import nibabel as nib
 
     from lungscope.eval.froc import compute_froc
     from lungscope.models.detector import load_detector_checkpoint
 
+    if split != "val":
+        raise ValueError("detector checkpoint selection uses only validation")
+    if resume_path is not None and prediction_dir is not None:
+        raise ValueError("supply one prediction checkpoint destination")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = build_detector(cfg.get("arch_args")).to(device)
-    load_detector_checkpoint(model, torch.load(weights_path, map_location="cpu", weights_only=False))
-    model.to(device)
-    model.eval()
+    records, corpus_digest = corpus if corpus is not None else validation_corpus(cache_dir)
+    identity = {
+        "split": split,
+        "corpus_sha256": corpus_digest,
+        "weights_sha256": sha256_file(weights_path),
+        "preprocessing": {key: cfg.get(key) for key in ("arch_args", "window", "spacing_xyz")},
+        "evaluator": {
+            "detector.py": sha256_file(Path(__file__)),
+            "froc.py": sha256_file(Path(__file__).parents[1] / "eval" / "froc.py"),
+            "model": sha256_file(Path(__file__).parents[1] / "models" / "detector.py"),
+            "monai": importlib.metadata.version("monai"),
+            "torch": str(torch.__version__),
+            "device": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
+        },
+    }
+    identity = json.loads(json.dumps(identity))
+    evaluation_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    if prediction_dir is not None:
+        resume_path = Path(prediction_dir) / f"predictions-{evaluation_id}.json"
+        if restore_predictions is not None:
+            restore_predictions(resume_path)
+    saved: dict[str, list] = {}
+    if resume_path is not None:
+        resume_path = Path(resume_path)
+        if resume_path.is_file():
+            previous = json.loads(resume_path.read_text(encoding="utf-8"))
+            if previous.get("identity") != identity:
+                raise ValueError(f"prediction checkpoint identity mismatch: {resume_path}")
+            saved = dict(previous["predictions_by_scan"])
+            if set(saved) - {meta["series_uid"] for _, meta in records}:
+                raise ValueError("prediction checkpoint contains scans outside the verified corpus")
+    model = live_model
+    if model is not None:
+        model.eval()
+    added = False
+
+    def persist():
+        if resume_path is None:
+            return
+        resume_path.parent.mkdir(parents=True, exist_ok=True)
+        temp = resume_path.with_suffix(".tmp")
+        temp.write_text(
+            json.dumps({"identity": identity, "predictions_by_scan": saved}, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        temp.replace(resume_path)
+        if on_checkpoint is not None:
+            on_checkpoint(resume_path)
+
     predictions: list[dict] = []
     truths: list[dict] = []
     ignores: list[dict] = []
-    n_scans = 0
-    for path in sorted(Path(cache_dir).glob("*.boxes.json")):
-        meta = json.loads(path.read_text(encoding="utf-8"))
-        if str(meta.get("split")) != split:
-            continue
-        image_path = path.with_name(path.name.replace(".boxes.json", ".nii.gz"))
-        if not image_path.is_file():
-            continue
-        n_scans += 1
+    for n_scans, (image_path, meta) in enumerate(records, 1):
         uid = str(meta["series_uid"])
         for box in meta.get("boxes", []):
             if "center_xyz_mm_ras" not in box or "diameter_mm" not in box:
@@ -718,22 +893,54 @@ def evaluate_split(cache_dir: Path, cfg: dict, weights_path: Path, *, split: str
                 truths.append(item)
             elif readers >= 1:
                 ignores.append(item)
+        if uid in saved:
+            predictions.extend(saved[uid])
+            continue
+        if model is None:
+            model = build_detector(cfg.get("arch_args")).to(device)
+            load_detector_checkpoint(model, torch.load(weights_path, map_location="cpu", weights_only=False))
+            model.eval()
         image = nib.load(str(image_path))
         lo, hi = meta.get("window", cfg.get("window", [-1024.0, 300.0]))
         scaled = _window_unit(np.asarray(image.dataobj), float(lo), float(hi))
         tensor = prepare_detector_image(scaled, device=device)
         with torch.no_grad():
             detections = model(tensor, use_inferer=True)
-        predictions.extend(_prediction_centres(detections, np.asarray(image.affine), uid))
+        found = _prediction_centres(detections, np.asarray(image.affine), uid)
+        saved[uid] = found
+        added = True
+        predictions.extend(found)
+        if n_scans == 1 or n_scans % 10 == 0:
+            persist()
         if n_scans == 1 or n_scans % 10 == 0:
             print(f"  {split} {n_scans} scans, predictions={len(predictions)}", flush=True)
-    scored = compute_froc(predictions, truths, ignores, scan_count=n_scans)
+    if added:
+        persist()
+    scored = compute_froc(predictions, truths, ignores, scan_count=len(records))
     scored["split"] = split
     scored["weights"] = str(weights_path)
+    scored["identity"] = identity
+    scored["evaluation_id"] = evaluation_id
     at_one = scored["sensitivity_at"].get(1.0, scored["sensitivity"][3])
     scored["sensitivity_at_1_fp"] = at_one
-    print(f"FROC {split} at 1 FP/scan = {at_one:.4f} scans={n_scans} truths={scored['n_truths']}", flush=True)
+    print(f"FROC {split} at 1 FP/scan = {at_one:.4f} scans={len(records)} truths={scored['n_truths']}", flush=True)
     return scored
+
+
+def validation_corpus(cache_dir: Path) -> tuple[list, str]:
+    """Fingerprint the actual validation images and annotations before inference."""
+    from lungscope.settings import get_settings
+
+    digest = hashlib.sha256()
+    split_file = get_settings().repo_root / "splits" / "val.csv"
+    digest.update(sha256_file(split_file).encode())
+    records = list(detection_records(cache_dir, "val"))
+    for image_path, meta in records:
+        digest.update(hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).digest())
+        digest.update(sha256_file(image_path).encode())
+    if not records:
+        raise ValueError("validation has no readable detector cases")
+    return records, digest.hexdigest()
 
 
 def benchmark_cached_subset(
@@ -937,9 +1144,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("configs/detector.yaml"))
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--stop-after-epoch", type=int)
     parser.add_argument("--tiny", action="store_true")
     parser.add_argument("--phantom", type=Path, default=None, help="phantom directory with phantom.mhd and truth.json")
-    parser.add_argument("--weights", type=Path, default=None, help="bundle checkpoint for the phantom run")
+    parser.add_argument("--weights", type=Path, default=None, help="bundle checkpoint for training or phantom evaluation")
     args = parser.parse_args(argv)
     cfg = load_yaml(args.config)
     if args.phantom is not None:
@@ -948,7 +1156,8 @@ def main(argv: list[str] | None = None) -> int:
         result = evaluate_phantom(cfg, args.phantom, args.weights)
         print("STEP09_PHANTOM " + json.dumps(result))
         return 0 if result["passed"] else 1
-    print(train(cfg, resume=args.resume, tiny=args.tiny))
+    print(train(cfg, resume=args.resume, tiny=args.tiny, weights_path=args.weights,
+                stop_after_epoch=args.stop_after_epoch))
     return 0
 
 

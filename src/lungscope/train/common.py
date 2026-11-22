@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
+import random
 from pathlib import Path
 
+import numpy as np
 import torch
 import yaml
 
@@ -20,17 +25,174 @@ def run_dir(model_name: str) -> Path:
     return path
 
 
-def save_checkpoint(path: Path, model, optimizer, step: int, metrics: dict) -> None:
+def save_checkpoint(path: Path, model, optimizer, step: int, metrics: dict, **state) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
     torch.save(
         {
             "state_dict": model.state_dict(),
             "optimizer": optimizer.state_dict() if optimizer is not None else None,
             "step": int(step),
             "metrics": metrics,
+            **state,
         },
-        path,
+        temporary,
     )
+    temporary.replace(path)
+
+
+def seed_training(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+
+def training_device(cfg: dict) -> torch.device:
+    value = cfg.get("device", "auto")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu") if value == "auto" else torch.device(value)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("CUDA training was requested but CUDA is unavailable")
+    return device
+
+
+def digest_object(value) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def update_parameters(loss, optimizer, scaler, *, inspect=False) -> tuple[float, bool]:
+    if not bool(torch.isfinite(loss)):
+        raise RuntimeError("non-finite training loss")
+    optimizer.zero_grad(set_to_none=True)
+    scaler.scale(loss).backward()
+    probe = None
+    if inspect:
+        for group in optimizer.param_groups:
+            for parameter in reversed(group["params"]):
+                if parameter.grad is not None and bool(parameter.grad.ne(0).any()):
+                    probe = (parameter, parameter.detach().clone())
+                    break
+            if probe is not None:
+                break
+    scale = scaler.get_scale()
+    scaler.step(optimizer)
+    scaler.update()
+    applied = scaler.get_scale() >= scale
+    if inspect and applied and (probe is None or torch.equal(probe[0].detach(), probe[1])):
+        raise RuntimeError("training backward pass did not change the inspected parameter")
+    return float(loss.detach()), applied
+
+
+class EpochRun:
+    """Resume exact epoch-boundary state and checkpoint by a declared validation score."""
+
+    def __init__(
+        self, task, cfg, model, optimizer, data_identity, *, scheduler=None,
+        scaler=None, resume=False, initial_best=None,
+    ):
+        from lungscope.data.detector_shards import sha256_file
+        from lungscope.settings import get_settings
+
+        self.task = task
+        self.name = str(cfg.get("run_name", task))
+        self.directory = run_dir(self.name)
+        self.model = model
+        self.optimizer = optimizer
+        self.scheduler = scheduler
+        self.scaler = scaler
+        self.device = next(model.parameters()).device
+        self.step = 0
+        self.epoch = 0
+        self.best = initial_best
+        self.best_epoch = 0
+        self.metrics = {}
+        splits = get_settings().splits_dir
+        self.identity = digest_object({
+            "format": 2, "task": task, "config": cfg, "data": data_identity,
+            "splits": {name: sha256_file(splits / f"{name}.csv") for name in ("train", "val")},
+            "device": self.device.type, "torch": str(torch.__version__),
+        })
+        self.updates_per_epoch = int(cfg.get("updates_per_epoch", 0))
+        last = self.directory / "last.pt"
+        if not resume:
+            if last.exists():
+                raise RuntimeError(f"run {self.name} already exists; use --resume or a distinct name")
+            return
+        if not last.is_file():
+            restore_run(task, self.name, self.directory)
+        if not last.is_file():
+            raise FileNotFoundError(f"no durable last.pt for run {self.name}")
+        blob = torch.load(last, map_location="cpu", weights_only=False)
+        if blob.get("identity") != self.identity:
+            raise RuntimeError(f"checkpoint lineage mismatch for run {self.name}")
+        self.metrics = blob["metrics"]
+        self.epoch = self.metrics["epoch"]
+        self.step = blob["step"]
+        if not (
+            type(self.epoch) is int and 1 <= self.epoch <= int(cfg["epochs"])
+            and type(self.step) is int and self.step > 0
+            and self.metrics["step"] == self.step
+            and blob["optimizer"]["state"]
+            and math.isfinite(self.metrics["loss"])
+        ):
+            raise RuntimeError(f"invalid checkpoint counters or optimizer state for {self.name}")
+        if self.updates_per_epoch and self.step > self.epoch * self.updates_per_epoch:
+            raise RuntimeError(f"checkpoint exceeds the run update budget for {self.name}")
+        tensors = list(blob["state_dict"].values())
+        tensors.extend(value for group in blob["optimizer"]["state"].values() for value in group.values()
+                       if torch.is_tensor(value))
+        if not all(bool(torch.isfinite(value).all()) for value in tensors):
+            raise RuntimeError(f"non-finite checkpoint tensors for {self.name}")
+        model.load_state_dict(blob["state_dict"], strict=True)
+        optimizer.load_state_dict(blob["optimizer"])
+        for parameter, slots in optimizer.state.items():
+            for name in ("momentum_buffer", "exp_avg", "exp_avg_sq"):
+                if name in slots and slots[name].shape != parameter.shape:
+                    raise RuntimeError(f"invalid optimizer slot {name} for {self.name}")
+        if scheduler is not None:
+            scheduler.load_state_dict(blob["scheduler"])
+        if scaler is not None:
+            scaler.load_state_dict(blob["scaler"])
+        self.best = blob["best"]
+        self.best_epoch = blob["best_epoch"]
+        rng = blob["rng"]
+        random.setstate(rng["python"])
+        np.random.set_state(rng["numpy"])
+        torch.random.set_rng_state(rng["torch"])
+        if self.device.type == "cuda":
+            torch.cuda.set_rng_state_all(rng["cuda"])
+
+    def finish_epoch(self, epoch, metrics, selection=None):
+        if self.scheduler is not None:
+            self.scheduler.step()
+        if selection is not None:
+            if not all(math.isfinite(value) for value in selection):
+                raise RuntimeError(f"non-finite selection score for {self.name}")
+            if self.best is None or selection > self.best:
+                self.best = selection
+                self.best_epoch = epoch
+                save_checkpoint(
+                    self.directory / "best.pt", self.model, None, self.step,
+                    {**metrics, "epoch": epoch, "step": self.step}, identity=self.identity,
+                )
+        self.epoch = epoch
+        self.metrics = {
+            **metrics, "epoch": epoch, "step": self.step, "best_epoch": self.best_epoch,
+            "learning_rate_next": self.optimizer.param_groups[0]["lr"],
+        }
+        save_checkpoint(
+            self.directory / "last.pt", self.model, self.optimizer, self.step, self.metrics,
+            identity=self.identity, best=self.best, best_epoch=self.best_epoch,
+            scheduler=self.scheduler.state_dict() if self.scheduler is not None else None,
+            scaler=self.scaler.state_dict() if self.scaler is not None else None,
+            rng={
+                "python": random.getstate(), "numpy": np.random.get_state(),
+                "torch": torch.random.get_rng_state(),
+                "cuda": torch.cuda.get_rng_state_all() if self.device.type == "cuda" else None,
+            },
+        )
+        write_metrics(self.directory, self.metrics)
+        sync_epoch(self.task, self.name, self.directory)
+        print("EPOCH_DONE " + json.dumps(self.metrics, sort_keys=True), flush=True)
 
 
 def write_metrics(directory: Path, metrics: dict) -> Path:
@@ -43,7 +205,7 @@ def write_metrics(directory: Path, metrics: dict) -> Path:
 
 
 def _rclone_copyto(src: Path, remote: str) -> None:
-    """One file, ``--tpslimit 2``. A 403 waits 60s, up to 30 attempts."""
+    """Upload one file with Drive checksum comparison and one bounded transient retry."""
     import os
     import subprocess
     import time
@@ -51,7 +213,7 @@ def _rclone_copyto(src: Path, remote: str) -> None:
     config = os.environ.get("RCLONE_CONFIG", "/root/.config/rclone/rclone.conf")
     if not Path(config).is_file():
         return
-    for attempt in range(1, 31):
+    for attempt in range(1, 3):
         proc = subprocess.run(
             [
                 "rclone",
@@ -62,6 +224,7 @@ def _rclone_copyto(src: Path, remote: str) -> None:
                 config,
                 "--drive-chunk-size",
                 "128M",
+                "--checksum",
                 "--tpslimit",
                 "2",
                 "--retries",
@@ -71,45 +234,80 @@ def _rclone_copyto(src: Path, remote: str) -> None:
             ],
             capture_output=True,
             text=True,
+            timeout=120,
         )
         if proc.returncode == 0:
             return
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()
         line = detail[-1][:200] if detail else f"exit {proc.returncode}"
         rate_limited = "403" in (proc.stderr or "") or "rateLimit" in (proc.stderr or "")
-        wait = 60 if rate_limited else min(180, 20 * attempt)
-        print(f"    checkpoint {src.name} attempt {attempt}/30 failed; sleeping {wait}s; {line}", flush=True)
-        time.sleep(wait)
+        if attempt == 1 and (rate_limited or any(word in line.lower() for word in ("timeout", "connection", "503"))):
+            wait = 60 if rate_limited else 5
+            print(f"checkpoint {src.name} transient failure; retry in {wait}s; {line}", flush=True)
+            time.sleep(wait)
+            continue
+        break
     raise RuntimeError(f"gave up syncing {src.name} to {remote}")
 
 
 def sync_epoch(model_name: str, run_name: str, directory: Path) -> None:
-    """Copy ``last.pt``, ``best.pt`` and ``metrics.json`` to Drive, one file at a time."""
+    """Commit a checksum-verified epoch on Drive before advancing the resume pointer."""
+    import os
+    import subprocess
+
+    from lungscope.data.detector_shards import sha256_file
+
+    config = Path(os.environ.get("RCLONE_CONFIG", "/root/.config/rclone/rclone.conf"))
+    if not config.is_file():
+        return
     remote_dir = f"gdrive:lungscope/runs/{model_name}/{run_name}"
+    metrics_file = directory / "metrics.json"
+    epoch = int(json.loads(metrics_file.read_text(encoding="utf-8"))["epoch"])
+    receipt = {"version": 1, "epoch": epoch, "files": {}}
     for name in ("last.pt", "best.pt", "metrics.json"):
         src = directory / name
-        if src.is_file():
-            _rclone_copyto(src, f"{remote_dir}/{name}")
+        if not src.is_file():
+            continue
+        digest = sha256_file(src)
+        relative = f"weights/best-{digest}.pt" if name == "best.pt" else f"epochs/{epoch:04d}/{name}"
+        remote = f"{remote_dir}/{relative}"
+        _rclone_copyto(src, remote)
+        info = subprocess.run(
+            ["rclone", "lsjson", remote, "--stat", "--hash", "--hash-type", "SHA-256",
+             "--config", str(config), "--retries", "1"],
+            check=True, capture_output=True, text=True, timeout=35,
+        )
+        observed = json.loads(info.stdout)
+        size = src.stat().st_size
+        if observed["Size"] != size or observed["Hashes"]["sha256"] != digest:
+            raise RuntimeError(f"Drive checkpoint digest mismatch for {name}")
+        receipt["files"][name] = {"path": relative, "sha256": digest, "bytes": size}
+    pointer = directory / "checkpoint.json"
+    pointer.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    _rclone_copyto(pointer, f"{remote_dir}/checkpoint.json")
+    print(f"CHECKPOINT_DURABLE {remote_dir}/checkpoint.json epoch={epoch}", flush=True)
 
 
 def restore_run(model_name: str, run_name: str, directory: Path) -> bool:
-    """Pull a previous epoch's checkpoints when ``--resume`` starts on a fresh disk."""
+    """Restore only the generation named by the last verified Drive receipt."""
     import os
     import subprocess
+
+    from lungscope.data.detector_shards import sha256_file
 
     config = os.environ.get("RCLONE_CONFIG", "/root/.config/rclone/rclone.conf")
     if not Path(config).is_file():
         return False
     directory.mkdir(parents=True, exist_ok=True)
     remote_dir = f"gdrive:lungscope/runs/{model_name}/{run_name}"
-    found = False
-    for name in ("last.pt", "best.pt", "metrics.json"):
-        dest = directory / name
-        proc = subprocess.run(
+    receipt = directory / "checkpoint.json"
+
+    def pull(relative, dest):
+        subprocess.run(
             [
                 "rclone",
                 "copyto",
-                f"{remote_dir}/{name}",
+                f"{remote_dir}/{relative}",
                 str(dest),
                 "--config",
                 config,
@@ -117,15 +315,30 @@ def restore_run(model_name: str, run_name: str, directory: Path) -> bool:
                 "128M",
                 "--tpslimit",
                 "2",
+                "--checksum",
                 "--retries",
                 "1",
             ],
-            capture_output=True,
-            text=True,
+            check=True, capture_output=True, text=True, timeout=180,
         )
-        if proc.returncode == 0 and dest.is_file():
-            found = True
-    return found
+
+    pull("checkpoint.json", receipt)
+    record = json.loads(receipt.read_text(encoding="utf-8"))
+    if record.get("version") != 1 or type(record.get("epoch")) is not int:
+        raise RuntimeError("unexpected remote checkpoint receipt format")
+    for name in ("best.pt", "metrics.json", "last.pt"):
+        spec = record["files"].get(name)
+        if spec is None and name == "best.pt":
+            continue
+        expected = f"weights/best-{spec['sha256']}.pt" if name == "best.pt" else f"epochs/{record['epoch']:04d}/{name}"
+        if spec["path"] != expected:
+            raise RuntimeError("remote checkpoint receipt names a different generation")
+        temp = directory / f"{name}.download"
+        pull(expected, temp)
+        if temp.stat().st_size != spec["bytes"] or sha256_file(temp) != spec["sha256"]:
+            raise RuntimeError(f"downloaded checkpoint does not match the receipt: {name}")
+        temp.replace(directory / name)
+    return True
 
 
 class CheckpointRejected(RuntimeError):

@@ -387,7 +387,7 @@ def crop_roi(
 
     center = np.asarray(center_xyz_mm, dtype=np.float64).reshape(3)
     # ROI origin = centre minus half a cube, in world millimetres along the scan axes.
-    half_extent_xyz = np.asarray(spacing[::-1], dtype=np.float64) * (np.asarray(size[::-1]) - 1) / 2.0
+    half_extent_xyz = np.asarray(spacing, dtype=np.float64) * (np.asarray(size[::-1]) - 1) / 2.0
     origin_xyz = center - scan.direction @ half_extent_xyz
 
     # Build the ROI grid's samples by mapping each output voxel back into the source.
@@ -396,9 +396,9 @@ def crop_roi(
     # (x, y, z) for every output voxel, then to source (z, y, x).
     xyz = (
         np.asarray(origin_xyz)[None, None, None, :]
-        + gx[..., None] * scan.direction[:, 0]
-        + gy[..., None] * scan.direction[:, 1]
-        + gz[..., None] * scan.direction[:, 2]
+        + gx[..., None] * spacing[0] * scan.direction[:, 0]
+        + gy[..., None] * spacing[1] * scan.direction[:, 1]
+        + gz[..., None] * spacing[2] * scan.direction[:, 2]
     )
     source_inverse = np.linalg.inv(scan.direction @ np.diag(np.asarray(scan.spacing_xyz)))
     source_zyx = (xyz - np.asarray(scan.origin_xyz)) @ source_inverse.T
@@ -410,8 +410,9 @@ def crop_roi(
     # entirely, which is how 2 of 2,389 cubes came back empty even with the right mask.
     order = 0 if is_mask else 1
     values = ndimage.map_coordinates(
-        scan.array.astype(np.float32),
+        scan.array,
         coordinates,
+        output=np.float32,
         order=order,
         mode="constant",
         cval=0.0 if is_mask else float(pad_hu),

@@ -4,11 +4,22 @@ Live session memory. Read this before touching code. Keep under 300 lines; appen
 
 ## Status
 
-- Current step: **09 Gate E running, cap 30 units from 92.68**
-- State: **Train-only filter tested. Gate D still deferred until the selected checkpoint is measured. No tag yet.**
-- Starting balance: **92.68**. Stop before **62.68** (29 units spent, under the 30-unit approval). 0 assignments at launch.
+- Current step: **09, preservation and matched validation of epoch 3 and the bundle baseline**
+- State: **Epoch 3 passed the unchanged detector phantom at 3 mm. The matched comparison preserved 90 epoch-3 validation scans before a workstation sleep interrupted polling.**
+- Shared Steps 09–16 ceiling at this goal's start: **84.77 Colab units** on **2026-11-22 00:43 IST**, **0** assignments and **0.00/hr**. The previous 7.91-unit spend was historical. The earlier Step 09 cap and floor are superseded.
 
-## Resume here (Execution Plan — Stages A to E)
+## Resume here (2026-11-22 goal)
+
+- Last live predecessor step: epoch 4/50 step 325/531 (terminal 674225). Last durable detector generation: epoch 3/50, 1,593 updates, `gdrive:lungscope/runs/detector/gate-e/last.pt`, 167,349,161 bytes, SHA-256 `be74f60331d4858f2d70fc89c08a01e26144d609e30b70711393fd189cdec8f0`. Local checksum match in `runs/recovery-20261122/last.pt`. Historical generation stays untouched.
+- Run ID **epoch03-comparison-v1**, session **ls-epoch03-compare-v1**, local supervisor PID **14804**. Launch balance **84.77** at **2026-11-22 01:00 IST**, cap **3.0 units** and **4,800 s** remote runtime. Purpose: compare the two fixed checkpoints without training. Local supervisor log `runs/recovery-20261122/epoch03-comparison-v1.log` and Drive `gdrive:lungscope/runs/detector/epoch03-comparison-v1/`.
+- Verified phantom checkpoint receipt by **01:04 IST**, live **84.63 units**, **1.94/hr**, one intended assignment. Epoch 3 errors for 8 mm and 12 mm were **2.1760 mm and 1.4102 mm** (both at most 3 mm). Baseline errors **2.7169 and 4.8751 mm**. Drive `phantom.json` SHA-256 `a0356b9a0f6169d67cd2856b688f19d28d1d659012fd37d7d9f7f9e08e77c5d6`. Selection still awaits FROC.
+- At **06:51 IST**, Colab confirms **83.50 units, 0.00/hr, 0 assignments**. Charged delta **1.27 units**. The Windows Kernel-Power events recorded standby at 01:19:38. After wake, the guard stopped on a missing usage reading and reconciled release. Verified `predictions-3f75f33e51855b6d9cd31673e01080b2128f13204bdfd05cc02f85b1b2edaaec.json` from the same Drive run, **90/151** scans, digest `1b82206dfd4e78808f78f2d9865a0a0d60df3493e2c3ed475123a768c0b0c16c`.
+- At **06:54 IST**, prelaunch balance **83.50**, **0** assignments. Next guarded CPU run **detector-validation-stage-v1**, session **ls-val-stage-v1**, cap **0.50** units / **2,700 s**. Project 18–35 minutes and roughly **0.02–0.16** units from historical CPU rates. Stop at verified `gdrive:lungscope/caches/detector-validation-v1/manifest.json` or a guard stop. Log `runs/recovery-20261122/detector-validation-stage-v1.log`. Retain 83.00 units for comparison, downstream trials and final evaluation.
+- Next action after stage: verify Drive manifest digest, usage, assignment release and intact 90-scan predictions. Retry the comparison once with the compact cache and the evaluator snapshot SHA-256 `aec8d72bfda7a54ab88f967c794270391011b2c9ae00863a4bb37e9c74655a34` from `gdrive:lungscope/runs/detector/epoch03-comparison-v1/evaluation-source.zip`. Open the held-out data only after Step 13 prerequisites and a durable final run ID.
+- Codex usage reset: no use recorded. The user reported 87% on 2026-11-22 and asked to set the reset rule aside for now.
+- Step 15 visual comparison answered **Yes, approve the visual layout** for the running synthetic preview at `http://localhost:8000/?demo=1`. Browser and API fixture checks are in `docs/EVALUATION.md`. Trained-weight browser uploads and the final bundle remain unverified.
+
+## Historical execution plan (Stages A to E)
 
 Why this plan changed from bulk JarvisLabs copy:
 - On 2026-11-12, `python scripts/gdrive_probe.py` measured JarvisLabs `/home/jl_fs` -> `gdrive:` at **`0.409 MiB/s`** (`100 MiB` in `244.324 s`).
@@ -114,6 +125,6 @@ Full Step 00–05 function map is preserved in `docs/HISTORY.md`. Additions / ac
 | `scripts/probe_volume_budget.py` | `main()` | Full-scan nodule volume census behind the 41-voxel term | 06 |
 | `scripts/stop_remote.py` | `main()` | Guarded emergency stop + pause for JarvisLabs processes | 06 |
 
-## Next command
+## Historical next command
 
 Do not start the 20-epoch or 50-epoch run. The subset timing puts 20 epochs plus both val passes and one full restore at about 5.6 h and 10.9 units, and 50 epochs at about 12.4 h and 24.0 units, at 1.94/hr. Balance **92.68**. Gate D stays deferred. Gate E stays paused.

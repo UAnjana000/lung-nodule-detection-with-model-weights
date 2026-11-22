@@ -56,14 +56,20 @@ def load_weights(model_name: str, version: str = "active"):
     except KeyError as exc:
         raise KeyError(f"{model_name} has no version {chosen!r}") from exc
 
-    pt_path = weights / entry["file"]
+    pt_path = (weights / entry["file"]).resolve()
+    if not pt_path.is_relative_to(weights.resolve()):
+        raise ValueError("weight file must be inside the model registry")
+    if "bytes" in entry and pt_path.stat().st_size != int(entry["bytes"]):
+        raise ValueError(f"size mismatch for {pt_path.name}")
     digest = _sha256(pt_path)
     if digest != entry["sha256"]:
         raise ValueError(f"sha256 mismatch for {pt_path.name}")
 
     architecture = entry["architecture"]
+    if architecture["builder"] != _BUILDERS[model_name]:
+        raise ValueError(f"unexpected architecture builder for {model_name}")
     model = _call_builder(str(architecture["builder"]), dict(architecture.get("arch_args") or {}))
-    blob = torch.load(pt_path, map_location="cpu", weights_only=False)
+    blob = torch.load(pt_path, map_location="cpu", weights_only=True)
     state = blob["state_dict"] if isinstance(blob, dict) and "state_dict" in blob else blob
     _load_state(model, state)
     model.eval()
