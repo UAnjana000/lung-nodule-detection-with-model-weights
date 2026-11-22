@@ -70,7 +70,7 @@ def _validate_mhd(header: Path, payload: Path) -> None:
         raise ValueError("The MetaImage grid exceeds the supported 3D volume limit.")
 
 
-def _validate_dicom(directory: Path) -> None:
+def _validate_dicom(directory: Path) -> str:
     series = set()
     shape = set()
     count = 0
@@ -105,6 +105,7 @@ def _validate_dicom(directory: Path) -> None:
     rows, columns = next(iter(shape))
     if count * rows * columns > MAX_VOXELS:
         raise ValueError("The DICOM grid exceeds the supported 3D volume limit.")
+    return next(iter(series))
 
 
 def create_app(*, pipeline_loader=None) -> FastAPI:

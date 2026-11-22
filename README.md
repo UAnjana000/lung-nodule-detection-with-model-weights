@@ -43,8 +43,9 @@ to stop it.
 The live server uses the three registered versions from `model_weights/MANIFEST.json`. The
 `/api/health` response shows the versions and weight digests. Check the release status in
 `MODEL.md` before running live inference. The synthetic dashboard is available at
-`http://localhost:8000/?demo=1` or by opening `frontend/index.html?demo=1` in a browser
-with the backend stopped.
+`http://localhost:8000/?demo=1`. To run the demo without the analysis service, serve the
+self-contained page with `python -m http.server 8016 --bind 127.0.0.1 --directory frontend`
+and open `http://127.0.0.1:8016/?demo=1`. Once loaded, the demo works with that server stopped.
 
 The validated detector is registered as `epoch03-val151-20261122`. The segmenter and
 classifier release gates are still open. The approved preview is at `http://localhost:8000/?demo=1`.
@@ -78,8 +79,9 @@ verify SHA-256 before registration. Intermediate epochs live in the configured r
 and on Drive for Colab jobs.
 
 For the clean bundle gate, run `python scripts/bundle_check.py --help` and pass a new output
-folder, an upload from a frozen validation series, and its series UID. The script starts the
-same loopback server, validates both phantom formats and the real scan, and records the weights.
+folder, an upload from a frozen validation series, and its series UID. The script verifies the
+upload against the frozen series, starts the same loopback server, validates both phantom
+formats and the real scan, and records the upload and weight digests.
 The held-out evaluation is gated by the matching validation receipt and a durable final-run
 ledger. See `docs/EVALUATION.md` for commands, results and gate status.
 

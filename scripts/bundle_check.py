@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import io
 import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import venv
 import zipfile
@@ -34,6 +37,33 @@ def _upload_files(case: Path):
     raise ValueError("validation input must be a DICOM ZIP or a MetaImage header with its pair")
 
 
+def _verify_validation_input(case: Path, series_uid: str, reference_paths) -> list[dict]:
+    from backend.app import MAX_FILES, MAX_UPLOAD, _validate_dicom, _validate_mhd
+    from backend.jobs import safe_extract
+    from lungscope.data.detector_shards import sha256_file
+
+    files = _upload_files(case)
+    uploaded = [sha256_file(path) for path in files]
+    if len(files) == 1:
+        with tempfile.TemporaryDirectory(prefix="lungscope-bundle-validation-") as directory:
+            extracted = Path(directory)
+            safe_extract(case, extracted, MAX_UPLOAD, MAX_FILES)
+            if _validate_dicom(extracted) != series_uid:
+                raise ValueError("DICOM upload series does not match the frozen validation record")
+    else:
+        _validate_mhd(*files)
+        matching = False
+        for reference in map(Path, reference_paths):
+            if reference.suffix.lower() == ".mhd" and reference.is_file():
+                expected = _upload_files(reference)
+                if all(path.is_file() for path in expected) and [sha256_file(path) for path in expected] == uploaded:
+                    matching = True
+                    break
+        if not matching:
+            raise ValueError("MetaImage upload must match the frozen validation scan and payload")
+    return [{"bytes": path.stat().st_size, "sha256": digest} for path, digest in zip(files, uploaded)]
+
+
 def _upload(client, case, timeout):
     with ExitStack() as stack:
         files = [
@@ -48,11 +78,43 @@ def _upload(client, case, timeout):
     while time.monotonic() < deadline:
         status = client.get(f"/api/jobs/{job}").raise_for_status().json()
         if status["status"] == "done":
-            return client.get(f"/api/scans/{scan_id}/nodules").raise_for_status().json()
+            result = client.get(f"/api/scans/{scan_id}/nodules").raise_for_status().json()
+            return scan_id, result
         if status["status"] == "failed":
             raise RuntimeError(status.get("error", "analysis failed"))
         time.sleep(2)
     raise TimeoutError(f"inference exceeded {timeout}s")
+
+
+def _verify_real_board(client, scan_id: str, result: dict) -> dict:
+    from PIL import Image
+
+    from lungscope.explain.gradcam import TARGETS
+
+    finding = next((row for row in result["nodules"] if row["measurement"] is not None), None)
+    if finding is None:
+        raise RuntimeError("the validation upload produced no measurable finding to verify")
+    route = f"/api/scans/{scan_id}/nodules/{finding['nodule_id']}"
+    board = client.get(f"{route}/board").raise_for_status().json()
+    if board["shape_zyx"] != [64, 64, 64] or board["spacing_xyz"] != [1.0, 1.0, 1.0]:
+        raise RuntimeError("validation board has unexpected crop geometry")
+    if set(board["targets"]) != set(TARGETS):
+        raise RuntimeError("validation board lacks the classifier targets")
+    layers = [("ct", "solid"), ("mask", "solid")] + [("cam", target) for target in TARGETS]
+    previews = {}
+    for layer, target in layers:
+        response = client.get(f"{route}/slice", params={"plane": "axial", "index": 32,
+                                                       "layer": layer, "target": target}).raise_for_status()
+        with Image.open(io.BytesIO(response.content)) as png:
+            if png.format != "PNG" or png.size != (64, 64):
+                raise RuntimeError("validation board returned an invalid PNG")
+            png.load()
+        key = f"cam_{target}" if layer == "cam" else layer
+        previews[key] = hashlib.sha256(response.content).hexdigest()
+    unique_cams = len({previews[f"cam_{target}"] for target in TARGETS})
+    return {"nodule_id": finding["nodule_id"], "diameter_mean_mm": finding["diameter_mean_mm"],
+            "volume_mm3": finding["volume_mm3"], "distinct_target_previews": unique_cams,
+            "slice_png_sha256": previews}
 
 
 def _phantom_report(mhd, dicom, truth):
@@ -101,9 +163,11 @@ def check(bundle: Path, validation_scan: Path, validation_series_uid: str, timeo
 
     val = set(load_split("val").patient_id.astype(str))
     scans = pd.read_parquet(manifest_path())
-    rows = scans[(scans.series_uid.astype(str) == validation_series_uid) & scans.patient_id.astype(str).isin(val)]
+    rows = scans[(scans.series_uid.astype(str) == validation_series_uid)
+                 & scans.patient_id.astype(str).isin(val) & scans.readable.fillna(False)]
     if rows.empty:
-        raise ValueError("the supplied validation series is not in the frozen validation split")
+        raise ValueError("the supplied series is not a readable scan in the frozen validation split")
+    validation_files = _verify_validation_input(validation_scan, validation_series_uid, rows.path)
     for directory in (REPO / "src", REPO / "backend"):
         if any("/home/jl_fs" in path.read_text(encoding="utf-8") for path in directory.rglob("*.py")):
             raise ValueError("legacy filesystem path found in standalone runtime")
@@ -163,13 +227,14 @@ def check(bundle: Path, validation_scan: Path, validation_series_uid: str, timeo
                 raise TimeoutError("standalone server never became available")
             if health["status"] != "registered" or set(health["model_versions"]) != TASKS:
                 raise RuntimeError("standalone health response lacks registered models")
-            mhd = _upload(client, fixture / "phantom.mhd", timeout)
-            dicom = _upload(client, archive, timeout)
+            _, mhd = _upload(client, fixture / "phantom.mhd", timeout)
+            _, dicom = _upload(client, archive, timeout)
             geometry = _phantom_checks(mhd, dicom, truth)
-            real = _upload(client, validation_scan, timeout)
+            real_id, real = _upload(client, validation_scan, timeout)
             for result in (mhd, dicom, real):
                 if result["weights_sha256"] != health["weights_sha256"]:
                     raise RuntimeError("bundle result used different model weights from health")
+            board = _verify_real_board(client, real_id, real)
         finally:
             server.terminate()
             try:
@@ -178,7 +243,8 @@ def check(bundle: Path, validation_scan: Path, validation_series_uid: str, timeo
                 server.kill()
                 server.wait(timeout=10)
     report = {"health": health, "phantom_seed": 116, "phantom_geometry": geometry,
-              "validation_series_uid": validation_series_uid, "validation_findings": len(real["nodules"])}
+              "validation_series_uid": validation_series_uid, "validation_files": validation_files,
+              "validation_findings": len(real["nodules"]), "validation_board": board}
     (bundle / "bundle_receipt.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print("BUNDLE OK", flush=True)
     return report
