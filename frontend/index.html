@@ -16,7 +16,9 @@
 .linked-panes figure,.print-panes figure{margin:0;min-width:0;text-align:center}.linked-panes img,.print-panes img{width:100%;display:block;aspect-ratio:1;object-fit:contain;background:#182438;image-rendering:pixelated}
 .linked-panes figcaption,.print-panes figcaption{padding-top:4px;color:#65758c;font-size:12px}
 .slice-control{margin-top:10px}.probabilities>div{display:grid;grid-template-columns:110px 1fr 48px;align-items:center;gap:8px;margin:4px 0}
-progress{width:100%;accent-color:#34619b}.barrow{display:grid;grid-template-columns:44px 1fr 64px;align-items:center;gap:8px}#report-notes{white-space:pre-wrap}
+progress{width:100%;accent-color:#34619b}#report-notes{white-space:pre-wrap}
+#overview .grid>.panel{min-width:0}#chart{display:grid;grid-template-columns:repeat(auto-fit,minmax(48px,1fr));height:auto;max-height:300px;overflow:auto;gap:10px 8px}
+#chart .bar-track{height:96px;display:flex;align-items:flex-end}#chart .bar{margin:0 auto 4px;min-height:0}
 @media(max-width:560px){.upload-panel{grid-template-columns:1fr}.upload-panel .btn{justify-self:start}}
 @media print{.print-panes{max-width:420px;break-inside:avoid}.print-panes img{print-color-adjust:exact}}
 @media print{body:not(.report-ready) #report{display:none!important}}
@@ -190,15 +192,17 @@ function renderStats() {
   const scale=Math.max(1,...nodules.map(n=>n.diameter_mean_mm || 0));
   $('chart').replaceChildren(...nodules.map(n=>{
     const row=document.createElement('div');
-    const label=document.createElement('span');
-    const bar=document.createElement('progress');
+    const track=document.createElement('div');
+    const bar=document.createElement('div');
     const value=document.createElement('span');
-    row.className='barrow';
-    label.textContent=idOf(n);
-    bar.max=scale; bar.value=n.diameter_mean_mm ?? 0;
-    bar.setAttribute('aria-label','Nodule '+idOf(n));
-    value.textContent=unit(n.diameter_mean_mm,'mm');
-    row.append(label,bar,value);
+    row.className='barcol';
+    track.className='bar-track';
+    track.setAttribute('aria-hidden','true');
+    bar.className='bar';
+    bar.style.height=`${100*(n.diameter_mean_mm ?? 0)/scale}%`;
+    track.append(bar);
+    value.textContent=`Nodule ${idOf(n)} · ${unit(n.diameter_mean_mm,'mm')}`;
+    row.append(track,value);
     return row;
   }));
 }
