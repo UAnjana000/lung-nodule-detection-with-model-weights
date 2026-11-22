@@ -103,6 +103,12 @@ def train(
     window = tuple(cfg.get("window", [-1000.0, 400.0]))
     jitter = 0.0 if overfit else float(cfg.get("jitter_mm", 8.0))
     radial_jitter = bool(cfg.get("radial_jitter", False))
+    near_jitter = cfg.get("near_jitter")
+    if near_jitter is not None:
+        near_radius = float(near_jitter["radius_mm"])
+        near_fraction = float(near_jitter["fraction"])
+        if not radial_jitter or not 0 < near_radius < jitter or not 0 < near_fraction < 1:
+            raise ValueError("near-centre jitter requires a smaller radial limit and a fraction in (0, 1)")
     out = int(cfg.get("input_size", 96))
     focus_size = int(cfg.get("focused_loss_size", 0))
     focused_slice = None
@@ -125,14 +131,18 @@ def train(
             break
         model.train()
         rng = np.random.default_rng([seed, epoch])
+        near_draws = None
+        if near_jitter is not None:
+            near_draws = np.random.default_rng([seed, epoch, 1]).random(updates) < near_fraction
         losses = []
         skipped = 0
         for draw, index in enumerate(rng.permutation(len(records))[:updates]):
             case = load_nodule_record(records[index])
             if not np.allclose(case["spacing_xyz"], 1.0):
                 raise ValueError("segmenter training expects 1 mm nodule crops")
+            radius = near_radius if near_draws is not None and near_draws[draw] else jitter
             image, mask = crop_with_jitter(
-                case["image"], case["mask"], out, jitter, float(case["spacing_xyz"][0]), rng,
+                case["image"], case["mask"], out, radius, float(case["spacing_xyz"][0]), rng,
                 radial=radial_jitter,
             )
             image, mask = transform(image, mask, epoch, draw)
@@ -154,6 +164,8 @@ def train(
             raise RuntimeError("segmenter applied no optimizer updates")
         metrics = {"loss": float(np.mean(losses)), "epoch_updates": updates - skipped,
                    "amp_skipped": skipped, "recipe": cfg["recipe"], "offline": cfg["use_offline_aug"]}
+        if near_draws is not None:
+            metrics["near_jitter_attempts"] = int(near_draws.sum())
         score = None
         if epoch % interval == 0 or epoch == epochs:
             val = evaluate_segmenter(

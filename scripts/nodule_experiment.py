@@ -113,6 +113,8 @@ def main(argv=None):
     parser.add_argument("--positive-weight", type=float, help="positive BCE weight for a distinct segmenter trial")
     parser.add_argument("--dice-squared", action="store_true", help="square the Dice denominator terms for a segmenter trial")
     parser.add_argument("--radial-jitter", action="store_true", help="bound segmenter crop jitter by its physical radius")
+    parser.add_argument("--near-jitter", nargs=2, type=float, metavar=("RADIUS_MM", "FRACTION"),
+                        help="use a smaller jitter radius for a fraction of segmenter draws")
     parser.add_argument("--foreground-prior", type=float, help="segmenter output bias initialization probability")
     parser.add_argument("--evaluation-normalization", choices=("running", "per_crop"))
     parser.add_argument("--pooled-feature-size", type=int, help="centered layer4 pooling width for a classifier trial")
@@ -146,6 +148,12 @@ def main(argv=None):
         if args.task != "segmenter":
             raise ValueError("--radial-jitter applies to the segmenter")
         cfg["radial_jitter"] = True
+    if args.near_jitter is not None:
+        radius, fraction = args.near_jitter
+        if (args.task != "segmenter" or args.phase == "overfit" or not args.radial_jitter
+                or not 0 < radius < float(cfg["jitter_mm"]) or not 0 < fraction < 1):
+            raise ValueError("--near-jitter requires a smaller radial segmenter radius and a fraction in (0, 1)")
+        cfg["near_jitter"] = {"radius_mm": radius, "fraction": fraction}
     if args.foreground_prior is not None:
         if args.task != "segmenter" or not 0.0 < args.foreground_prior < 1.0:
             raise ValueError("--foreground-prior requires a segmenter probability in (0, 1)")

@@ -103,8 +103,13 @@ def test_detector_epoch_resume(training_root):
     }, training_root, cache_dir=cache)
 
 
-@pytest.mark.parametrize("task", ["segmenter", "classifier"])
-def test_nodule_epoch_resume(training_root, task):
+@pytest.mark.parametrize("task, options", [
+    pytest.param("segmenter", {}, id="segmenter"),
+    pytest.param("segmenter", {"radial_jitter": True, "near_jitter": {"radius_mm": 1.0, "fraction": 0.75}},
+                 id="segmenter-near-jitter"),
+    pytest.param("classifier", {}, id="classifier"),
+])
+def test_nodule_epoch_resume(training_root, task, options):
     cache = training_root / "data" / "processed" / "nodules"
     cache.mkdir(parents=True)
     grid = np.ogrid[:40, :40, :40]
@@ -124,4 +129,4 @@ def test_nodule_epoch_resume(training_root, task):
     )
     trainer = segmenter.train if task == "segmenter" else classifier.train
     compare_resume(trainer, {"input_size": 24, "arch_args": arch, "recipe": "mix",
-                             "jitter_mm": 3, "updates_per_epoch": 2}, training_root)
+                             "jitter_mm": 3, "updates_per_epoch": 2, **options}, training_root)
