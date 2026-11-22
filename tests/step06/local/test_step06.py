@@ -215,6 +215,26 @@ def test_describe_location_puts_superior_lesions_in_the_upper_third(
         assert f"{expected} third" in text, f"{name} at z={z:+.1f} was called {text!r}"
 
 
+def test_describe_location_uses_patient_axes_for_rotated_volume() -> None:
+    from lungscope.io.geometry import Scan, voxel_to_world
+    from lungscope.preprocess.lungmask import describe_location, split_sides
+
+    mask = np.zeros((22, 9, 22), dtype=bool)
+    mask[3:7, 2:5, 3:18] = True
+    mask[14:18, 2:5, 3:18] = True
+    direction = np.array([[0, 0, 1], [0, 1, 0], [-1, 0, 0]])
+    scan = Scan(mask.astype(np.int16), (1.0, 1.0, 1.0), (0.0, 0.0, 0.0), direction)
+    sides = split_sides(mask, scan=scan)
+    for voxel, expected in [
+        ((15, 3, 4), "left upper third (approximate)"),
+        ((19, 6, 4), "left upper third (approximate)"),
+        ((5, 3, 16), "right lower third (approximate)"),
+    ]:
+        point = voxel_to_world(scan, voxel)
+        assert describe_location(scan, mask, point, sides=sides) == expected
+        assert describe_location(scan, mask, point) == expected
+
+
 # ---------------------------------------------------------------- detector geometry
 
 

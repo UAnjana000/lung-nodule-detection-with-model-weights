@@ -120,7 +120,7 @@ class Pipeline:
             report("Identifying lungs")
             parameters = LungMaskParameters(**self.entries["detector"]["preprocessing"].get("lung_mask", {}))
             lungs = lung_mask(scan, config=parameters)
-            sides = split_sides(lungs)
+            sides = split_sides(lungs, scan=scan)
             for candidate in sorted(candidates, key=lambda value: value["score"], reverse=True):
                 centre = candidate["center_xyz"]
                 index = tuple(int(round(v)) for v in world_to_voxel(scan, centre))
