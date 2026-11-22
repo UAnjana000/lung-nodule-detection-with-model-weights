@@ -143,7 +143,7 @@ def _tiny_steps(cfg: dict, steps: int) -> list[float]:
 def train(
     cfg: dict, *, resume: bool = False, tiny: bool = False, recipe: str | None = None,
     use_offline_aug: bool = False, stop_after_epoch: int | None = None,
-    initial_checkpoint: Path | None = None,
+    initial_checkpoint: Path | None = None, solidity_teacher: Path | None = None,
 ) -> dict:
     """Train, or run the synthetic tiny loop when ``tiny`` is set."""
     cfg = {**cfg, "recipe": recipe or cfg.get("recipe", "mix"),
@@ -171,6 +171,16 @@ def train(
     records, sampling, weights, counts = fit_training_labels(
         records, balance_exponent=float(cfg.get("balance_exponent", 1.0)),
     )
+    teacher_targets = {}
+    teacher_weight = 0.0
+    if solidity_teacher is not None or "solidity_teacher_sha256" in cfg:
+        if overfit or cfg["recipe"] != "none" or cfg["use_offline_aug"]:
+            raise ValueError("centered solidity teacher targets require original, unaugmented training crops")
+        teacher_targets = load_solidity_teacher(solidity_teacher, cfg.get("solidity_teacher_sha256"), records)
+        teacher_weight = float(cfg["solidity_teacher_loss_weight"])
+        if not np.isfinite(teacher_weight) or teacher_weight <= 0:
+            raise ValueError("solidity teacher loss weight must be finite and positive")
+        print(f"SOLIDITY_TEACHER_TARGETS {len(teacher_targets)} weight={teacher_weight}", flush=True)
     transform = OnlineNoduleTransform("classifier", cfg["recipe"], seed)
     run = EpochRun(
         "classifier", cfg, model, opt, [records, validation, transform.configuration],
@@ -202,6 +212,7 @@ def train(
         indices = rng.permutation(len(records)) if overfit else rng.choice(len(records), updates, replace=True, p=sampling)
         losses = []
         skipped = 0
+        teacher_updates = 0
         for draw, index in enumerate(indices):
             row = records[index]
             case = load_nodule_record(row)
@@ -213,17 +224,24 @@ def train(
                     logits.float(), [row["solidity"]], [row["calcification"]], weights,
                     float(cfg.get("lambda", 1.0)),
                 )
+                if (teacher_target := teacher_targets.get(row["uid"])) is not None:
+                    probabilities = torch.as_tensor(teacher_target, dtype=torch.float32, device=device)
+                    soft_loss = -(probabilities * F.log_softmax(logits[0, :3].float(), dim=0)).sum()
+                    loss = loss + teacher_weight * soft_loss
             value, applied = update_parameters(loss, opt, scaler, inspect=run.step == 0)
             if run.step == 0 and applied:
                 print(f"TRAIN_UPDATE classifier {image.device} {tuple(image.shape)} "
                       f"input={image.dtype} logits={logits.dtype} amp={amp}", flush=True)
             run.step += int(applied)
             skipped += int(not applied)
+            teacher_updates += int(applied and teacher_target is not None)
             losses.append(value)
         if skipped == len(indices):
             raise RuntimeError("classifier applied no optimizer updates")
         metrics = {"loss": float(np.mean(losses)), "recipe": cfg["recipe"], "offline": cfg["use_offline_aug"],
                    "epoch_updates": len(indices) - skipped, "amp_skipped": skipped, "class_counts": counts}
+        if teacher_targets:
+            metrics["solidity_teacher_updates"] = teacher_updates
         score = None
         if epoch % interval == 0 or epoch == epochs:
             started = time.perf_counter()
@@ -250,6 +268,28 @@ def train(
                 score = (float(qualified), val["macro_f1"], val["calc_auroc"])
         run.finish_epoch(epoch, metrics, score)
     return {**run.metrics, "steps": run.step}
+
+
+def load_solidity_teacher(path: Path | None, expected_sha256: str | None, records: list[dict]) -> dict:
+    """Load probability targets for exactly the known solidity labels of frozen train."""
+    from lungscope.data.detector_shards import sha256_file
+    from lungscope.settings import get_settings
+
+    if path is None or sha256_file(path) != expected_sha256:
+        raise ValueError("solidity teacher file does not match the configured digest")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    expected_split = sha256_file(get_settings().splits_dir / "train.csv")
+    targets = payload.get("probabilities", {})
+    expected = {row["uid"] for row in records if row["solidity"] in _SOL}
+    if (payload.get("version") != 1 or payload.get("split") != "train"
+            or payload.get("classes") != list(_SOL) or payload.get("train_split_sha256") != expected_split
+            or not expected or not isinstance(targets, dict) or set(targets) != expected):
+        raise ValueError("solidity teacher targets do not match the known frozen training cases")
+    values = np.asarray(list(targets.values()), dtype=np.float64)
+    if (values.shape != (len(expected), 3) or not np.isfinite(values).all()
+            or (values < 0).any() or not np.allclose(values.sum(axis=1), 1.0)):
+        raise ValueError("solidity teacher must provide three valid class probabilities per case")
+    return targets
 
 
 def fit_training_labels(records, *, balance_exponent=1.0):

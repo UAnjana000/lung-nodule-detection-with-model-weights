@@ -88,3 +88,28 @@ def test_default_classifier_cases_can_be_saved_with_cohort_identity(monkeypatch,
         {"nodule_uid": "nodule-1", "patient_id": "patient-1", "solidity": "solid",
          "calcification": "absent", "logits": [0.0, 0.0, 5.0, -5.0]},
     ]
+
+
+def test_solidity_teacher_rejects_targets_outside_known_train_labels(monkeypatch, tmp_path) -> None:
+    import json
+    from types import SimpleNamespace
+
+    import pytest
+
+    from lungscope import settings
+    from lungscope.data.detector_shards import sha256_file
+    from lungscope.train.classifier import load_solidity_teacher
+
+    split = tmp_path / "train.csv"
+    split.write_text("patient_id\ntrain-patient\n", encoding="utf-8")
+    monkeypatch.setattr(settings, "get_settings", lambda: SimpleNamespace(splits_dir=tmp_path))
+    records = [{"uid": "known", "solidity": "solid"}, {"uid": "missing", "solidity": "missing"}]
+    target_path = tmp_path / "teacher.json"
+    payload = {"version": 1, "split": "train", "classes": ["ggo", "part_solid", "solid"],
+               "train_split_sha256": sha256_file(split), "probabilities": {"known": [0.1, 0.2, 0.7]}}
+    target_path.write_text(json.dumps(payload), encoding="utf-8")
+    assert load_solidity_teacher(target_path, sha256_file(target_path), records) == payload["probabilities"]
+    payload["probabilities"]["missing"] = [0.3, 0.3, 0.4]
+    target_path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="known frozen training cases"):
+        load_solidity_teacher(target_path, sha256_file(target_path), records)

@@ -106,6 +106,8 @@ def main(argv=None):
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--initialize-from", nargs=2, metavar=("CHECKPOINT", "SHA256"),
                         help="start a distinct full run from strict-loaded weights")
+    parser.add_argument("--solidity-teacher", nargs=2, metavar=("TARGETS", "SHA256"),
+                        help="use training-only soft solidity probabilities for a classifier experiment")
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--lambda-ce", type=float, help="explicit CE weight for a distinct segmenter trial")
     parser.add_argument("--positive-weight", type=float, help="positive BCE weight for a distinct segmenter trial")
@@ -179,6 +181,15 @@ def main(argv=None):
             if sha256_file(checkpoint) != digest:
                 raise ValueError("initialization checkpoint does not match its SHA-256")
             training_options["initial_checkpoint"] = checkpoint
+    if args.solidity_teacher is not None:
+        target_path, digest = args.solidity_teacher
+        if args.task != "classifier" or args.phase != "full" or args.offline or args.recipe != "none":
+            raise ValueError("solidity teacher targets require a full, unaugmented classifier experiment")
+        target_path = Path(target_path)
+        if sha256_file(target_path) != digest:
+            raise ValueError("solidity teacher file does not match its SHA-256")
+        cfg.update(solidity_teacher_sha256=digest, solidity_teacher_loss_weight=0.5)
+        training_options["solidity_teacher"] = target_path
     directory = get_settings().runs_dir / args.run_name
     directory.mkdir(parents=True, exist_ok=True)
     config_path = directory / "experiment.json"
