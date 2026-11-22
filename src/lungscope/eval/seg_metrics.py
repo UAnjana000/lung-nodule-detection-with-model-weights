@@ -73,6 +73,11 @@ def hd95_mm(pred: np.ndarray, gt: np.ndarray, spacing_xyz) -> float:
         return float(np.linalg.norm((shape - 1.0) * spacing_zyx))
     pred_s = _surface(pred)
     gt_s = _surface(gt)
+    # Distances are sampled only on the two surfaces. Their joint bounding box contains
+    # every possible nearest point and keeps the distance transforms off empty padding.
+    bounds = np.nonzero(pred_s | gt_s)
+    region = tuple(slice(int(axis.min()), int(axis.max()) + 1) for axis in bounds)
+    pred_s, gt_s = pred_s[region], gt_s[region]
     to_gt = distance_transform_edt(~gt_s, sampling=spacing_zyx)
     to_pred = distance_transform_edt(~pred_s, sampling=spacing_zyx)
     distances = np.concatenate([to_gt[pred_s], to_pred[gt_s]])
