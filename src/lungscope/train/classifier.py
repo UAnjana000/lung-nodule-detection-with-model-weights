@@ -142,6 +142,7 @@ def _tiny_steps(cfg: dict, steps: int) -> list[float]:
 def train(
     cfg: dict, *, resume: bool = False, tiny: bool = False, recipe: str | None = None,
     use_offline_aug: bool = False, stop_after_epoch: int | None = None,
+    initial_checkpoint: Path | None = None,
 ) -> dict:
     """Train, or run the synthetic tiny loop when ``tiny`` is set."""
     cfg = {**cfg, "recipe": recipe or cfg.get("recipe", "mix"),
@@ -155,6 +156,15 @@ def train(
     seed = int(cfg.get("seed", 17))
     seed_training(seed)
     model = build_classifier(cfg.get("arch_args")).to(device)
+    if resume and initial_checkpoint is not None:
+        raise ValueError("a classifier resume restores the run's own checkpoint")
+    if not resume and (initial_checkpoint is not None or "initial_checkpoint_sha256" in cfg):
+        from lungscope.data.detector_shards import sha256_file
+
+        if initial_checkpoint is None or sha256_file(initial_checkpoint) != cfg.get("initial_checkpoint_sha256"):
+            raise ValueError("classifier initialization checkpoint does not match the configured SHA-256")
+        source = torch.load(initial_checkpoint, map_location="cpu", weights_only=True)
+        model.load_state_dict(source["state_dict"], strict=True)
     opt = torch.optim.AdamW(model.parameters(), lr=float(cfg.get("lr", 2e-4)), weight_decay=float(cfg.get("weight_decay", 1e-4)))
     amp = bool(cfg.get("amp", False)) and device.type == "cuda"
     scaler = torch.amp.GradScaler(device.type, enabled=amp)
