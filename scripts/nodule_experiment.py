@@ -5,8 +5,12 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import platform
 import re
+import shutil
+import subprocess
 import time
+from importlib.metadata import version
 from pathlib import Path
 
 import torch
@@ -16,7 +20,7 @@ from lungscope.eval.seg_metrics import evaluate_segmenter
 from lungscope.models.segmenter import build_segmenter
 from lungscope.settings import get_settings
 from lungscope.train import classifier, segmenter
-from lungscope.train.common import _rclone_copyto, load_yaml, training_device
+from lungscope.train.common import _rclone_copyto, digest_object, load_yaml, training_device
 from lungscope.train.nodule_data import load_nodule_record, nodule_records
 
 
@@ -28,6 +32,31 @@ def _serializable(value):
     if isinstance(value, list):
         return [_serializable(element) for element in value]
     return value
+
+
+def record_execution_source(directory: Path, config_path: Path, remote: str) -> dict:
+    """Preserve the actual source and dependency identity of each execution."""
+    settings = get_settings()
+    root = settings.repo_root
+    files = [Path(__file__).resolve(), *sorted((root / "src" / "lungscope").rglob("*.py"))]
+    files.extend(root / "configs" / f"{name}.yaml" for name in ("segmenter", "classifier", "augment", "preprocess"))
+    commit = None
+    if git := shutil.which("git"):
+        result = subprocess.run([git, "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, timeout=10)
+        if result.returncode == 0:
+            commit = result.stdout.strip()
+    source = {
+        "repository_commit": commit,
+        "source_files_sha256": {path.relative_to(root).as_posix(): sha256_file(path) for path in files},
+        "python": platform.python_version(),
+        "packages": {name: version(name) for name in ("torch", "monai", "numpy", "scipy", "scikit-learn")},
+        "configuration_sha256": sha256_file(config_path),
+        "cohort_sha256": {split: sha256_file(settings.splits_dir / f"{split}.csv") for split in ("train", "val")},
+    }
+    receipt = directory / f"execution-source-{digest_object(source)}.json"
+    receipt.write_text(json.dumps(source, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _rclone_copyto(receipt, f"{remote}/{receipt.name}")
+    return {"file": receipt.name, "sha256": sha256_file(receipt)}
 
 
 def evaluate_best(task, config, checkpoint):
@@ -140,6 +169,7 @@ def main(argv=None):
     config_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     remote = f"gdrive:lungscope/runs/{args.task}/{args.run_name}"
     _rclone_copyto(config_path, f"{remote}/experiment.json")
+    source = record_execution_source(directory, config_path, remote)
     train = segmenter.train if args.task == "segmenter" else classifier.train
     started = time.perf_counter()
     result = train(cfg, resume=args.resume, stop_after_epoch=args.stop_after_epoch)
@@ -162,6 +192,7 @@ def main(argv=None):
         report["elapsed_seconds"] = time.perf_counter() - started
         report["last_epoch"] = result["epoch"]
         report["last_step"] = result["steps"]
+    report["execution_source"] = source
     receipt = directory / "evaluation.json"
     receipt.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     _rclone_copyto(receipt, f"{remote}/evaluation.json")
