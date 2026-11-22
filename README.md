@@ -67,8 +67,8 @@ and Drive receipts before resuming. Use a distinct run name or config for each e
 
 ```powershell
 python -m lungscope.train.detector --config configs/detector.yaml --weights <archived-model.pt>
-python scripts/nodule_experiment.py segmenter --phase trial --run-name seg-none-17 --epochs 3 --updates-per-epoch 256 --device cuda --amp
-python scripts/nodule_experiment.py classifier --phase trial --run-name cls-mix-17 --epochs 3 --updates-per-epoch 256 --recipe mix --device cuda
+python scripts/nodule_experiment.py segmenter --phase trial --run-name seg-none-17 --epochs 3 --updates-per-epoch 256 --device cuda --amp --foreground-prior 0.02 --dice-squared --positive-weight 128 --learning-rate 0.001
+python scripts/nodule_experiment.py classifier --phase trial --run-name cls-mix-17 --epochs 3 --updates-per-epoch 256 --recipe mix --device cuda --evaluation-normalization per_crop --balance-exponent 0.5
 ```
 
 Add `--offline` to a new mix run to use the verified Step 08 augmented set. Use `--phase overfit`
