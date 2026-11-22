@@ -15,13 +15,13 @@ previously lived. `ENVIRONMENT.md` records the workstation and current Colab env
 
 ## Run locally
 
-Use Python 3.10–3.13 and Git LFS. The Windows CPU path was exercised with PyTorch 2.15.0
-and MONAI 1.6.1. Run from the repository root in PowerShell.
+Use Python 3.10–3.13 and Git LFS. The Windows CPU path uses PyTorch 2.15.0, TorchVision
+0.29.2 and MONAI 1.6.1. Run from the repository root in PowerShell.
 
 ```powershell
 python -m venv .venv
 $lungscopePython = (Resolve-Path .venv\Scripts\python.exe).Path
-& $lungscopePython -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0+cpu
+& $lungscopePython -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0+cpu torchvision==0.29.2+cpu
 & $lungscopePython -m pip install -r requirements.txt monai==1.6.1
 git lfs checkout
 $env:PYTHONPATH = (Resolve-Path src).Path

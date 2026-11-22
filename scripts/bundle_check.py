@@ -124,8 +124,8 @@ def check(bundle: Path, validation_scan: Path, validation_series_uid: str, timeo
     venv.EnvBuilder(with_pip=True).create(venv_dir)
     interpreter = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     pip = [str(interpreter), "-m", "pip", "install"]
-    subprocess.run([*pip, "--index-url", "https://download.pytorch.org/whl/cpu", "torch==2.15.0+cpu"],
-                   cwd=bundle, check=True)
+    subprocess.run([*pip, "--index-url", "https://download.pytorch.org/whl/cpu",
+                    "torch==2.15.0+cpu", "torchvision==0.29.2+cpu"], cwd=bundle, check=True)
     subprocess.run([*pip, "-r", "requirements.txt", "monai==1.6.1"], cwd=bundle, check=True)
     env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LUNGSCOPE_")}
     env.update(PYTHONPATH=str(bundle / "src"), PYTHONUNBUFFERED="1")
