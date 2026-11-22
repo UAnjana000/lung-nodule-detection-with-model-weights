@@ -141,13 +141,23 @@ def evaluate_pipeline(
         raise PermissionError("final held-out evaluation requires full validation and a durable ledger")
     settings = get_settings()
     pipeline = Pipeline.load()
+    scan_manifest = manifest_path()
+    nodule_table = settings.data_dir / "nodules.parquet"
+    source_root = Path(__file__).parents[1]
     identity = {
         "weights": {name: row["sha256"] for name, row in pipeline.entries.items()},
         "thresholds": {name: row.get("thresholds", {}) for name, row in pipeline.entries.items()},
         "preprocessing": {name: row["preprocessing"] for name, row in pipeline.entries.items()},
         "manifest_sha256": sha256_file(settings.weights_dir / "MANIFEST.json"),
         "evaluator_sha256": sha256_file(Path(__file__)),
-        "pipeline_sha256": sha256_file(Path(__file__).parents[1] / "pipeline" / "infer.py"),
+        "pipeline_sha256": sha256_file(source_root / "pipeline" / "infer.py"),
+        "runtime_source_sha256": {
+            path.relative_to(source_root).as_posix(): sha256_file(path)
+            for path in sorted(source_root.rglob("*.py"))
+        },
+        "validation_split_sha256": sha256_file(settings.splits_dir / "val.csv"),
+        "input_manifest_sha256": sha256_file(scan_manifest),
+        "nodule_table_sha256": sha256_file(nodule_table),
     }
     output = Path(output).resolve()
     if split == "test":
@@ -165,7 +175,7 @@ def evaluate_pipeline(
             json.dump(receipt, handle, indent=2)
         assert_no_leakage()
     patients = set(load_split(split, allow_test=allow_test)["patient_id"].astype(str))
-    scans = pd.read_parquet(manifest_path())
+    scans = pd.read_parquet(scan_manifest)
     selected = scans[scans.patient_id.astype(str).isin(patients) & scans.readable.fillna(False)].copy()
     selected = selected.sort_values(["patient_id", "series_uid", "format"]).drop_duplicates("series_uid")
     if max_scans is not None:
@@ -176,7 +186,7 @@ def evaluate_pipeline(
     evaluation = {
         "split": split, "identity": identity, "max_scans": max_scans,
         "split_sha256": sha256_file(settings.splits_dir / f"{split}.csv"),
-        "input_manifest_sha256": sha256_file(manifest_path()), "run_id": output.name,
+        "input_manifest_sha256": identity["input_manifest_sha256"], "run_id": output.name,
     }
     receipt = output / "evaluation_identity.json"
     if receipt.exists() and json.loads(receipt.read_text(encoding="utf-8")) != evaluation:
@@ -195,7 +205,7 @@ def evaluate_pipeline(
             result = pipeline.analyze_scan(row.path, case_dir)
         cases[uid] = result
         print(f"PIPELINE_CASE {split} {index}/{len(selected)} findings={len(result.nodules)}", flush=True)
-    nodules = load_nodules()
+    nodules = load_nodules(nodule_table)
     report = {**evaluation, **aggregate_cases(cases, _truths(nodules[nodules.series_uid.astype(str).isin(cases)]))}
     report["scan_count"] = len(cases)
     report["patient_count"] = int(selected.patient_id.nunique())
