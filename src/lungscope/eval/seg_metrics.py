@@ -34,20 +34,26 @@ def center_crop(array: np.ndarray, size: int) -> np.ndarray:
     return array[slices]
 
 
-def crop_with_jitter(image: np.ndarray, mask: np.ndarray, out: int, jitter_mm: float, spacing_mm: float, rng) -> tuple[np.ndarray, np.ndarray]:
-    """Crop ``out``³ from a larger cube, shifting the centre by up to ``jitter_mm``.
+def crop_with_jitter(image: np.ndarray, mask: np.ndarray, out: int, jitter_mm: float, spacing_mm: float,
+                     rng, *, radial: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """Crop ``out``³ from a larger cube with identical image and mask offsets.
 
-    The shift stays inside the cube: an 8 mm jitter in a 128³ cube still leaves a 96³ crop.
+    With ``radial=True`` the Euclidean displacement stays within ``jitter_mm``.
+    The default retains the earlier per-axis distribution for existing training lineages.
     """
     image = np.asarray(image)
     mask = np.asarray(mask)
     if image.ndim != 3 or image.shape != mask.shape or not 0 < out <= min(image.shape):
         raise ValueError("jitter needs aligned 3D image and mask arrays that contain the crop")
     max_start = np.asarray(image.shape) - out
-    limit = int(round(jitter_mm / spacing_mm))
+    bound = jitter_mm / spacing_mm
+    limit = int(np.floor(bound) if radial else round(bound))
     start = max_start // 2
     if limit:
-        start = start + rng.integers(-limit, limit + 1, size=3)
+        delta = rng.integers(-limit, limit + 1, size=3)
+        while radial and delta @ delta > bound * bound:
+            delta = rng.integers(-limit, limit + 1, size=3)
+        start = start + delta
     slices = tuple(slice(offset, offset + out) for offset in np.clip(start, 0, max_start))
     return image[slices], mask[slices]
 

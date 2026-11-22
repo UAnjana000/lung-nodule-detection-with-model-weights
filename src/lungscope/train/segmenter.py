@@ -102,6 +102,7 @@ def train(
     )
     window = tuple(cfg.get("window", [-1000.0, 400.0]))
     jitter = 0.0 if overfit else float(cfg.get("jitter_mm", 8.0))
+    radial_jitter = bool(cfg.get("radial_jitter", False))
     out = int(cfg.get("input_size", 96))
     focus_size = int(cfg.get("focused_loss_size", 0))
     focused_slice = None
@@ -131,7 +132,8 @@ def train(
             if not np.allclose(case["spacing_xyz"], 1.0):
                 raise ValueError("segmenter training expects 1 mm nodule crops")
             image, mask = crop_with_jitter(
-                case["image"], case["mask"], out, jitter, float(case["spacing_xyz"][0]), rng
+                case["image"], case["mask"], out, jitter, float(case["spacing_xyz"][0]), rng,
+                radial=radial_jitter,
             )
             image, mask = transform(image, mask, epoch, draw)
             inputs = torch.as_tensor(window_unit(image, *window), device=device)[None, None]

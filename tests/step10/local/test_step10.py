@@ -33,6 +33,18 @@ def test_jitter_stays_inside_the_128_cube() -> None:
         assert cropped_mask.shape == (96, 96, 96)
 
 
+def test_radial_jitter_keeps_aligned_crops_within_eight_mm() -> None:
+    image = np.arange(32**3).reshape((32,) * 3)
+    rng = np.random.default_rng(5)
+    distances = []
+    for _ in range(100):
+        crop, alignment = crop_with_jitter(image, image, 8, 8.0, 1.0, rng, radial=True)
+        start = np.unravel_index(crop[0, 0, 0], image.shape)
+        distances.append(float(np.linalg.norm(np.asarray(start) - 12)))
+        assert np.array_equal(crop, alignment)
+    assert 7 < max(distances) <= 8
+
+
 def test_identical_masks_have_perfect_overlap_and_zero_measurement_error() -> None:
     mask = _sphere(32, 6)
     metrics = pair_metrics(mask, mask, (1.0, 1.0, 1.0))
