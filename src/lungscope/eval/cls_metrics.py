@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import numpy as np
 import torch
 from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_score, roc_auc_score, roc_curve
@@ -81,7 +84,10 @@ def _ece(y: np.ndarray, p: np.ndarray, bins: int = 10) -> float:
     return float(error)
 
 
-def evaluate_classifier(model, split: str, *, batches=None, threshold: float | None = 0.5) -> dict:
+def evaluate_classifier(
+    model, split: str, *, batches=None, threshold: float | None = 0.5,
+    predictions_path: Path | None = None,
+) -> dict:
     """Run ``model`` on one split, or on ``batches`` of ``image``, ``solidity``, ``calcification``."""
     if split not in {"train", "val"}:
         raise ValueError("classifier evaluation does not read the test split")
@@ -93,6 +99,7 @@ def evaluate_classifier(model, split: str, *, batches=None, threshold: float | N
     chunks = []
     sol_all = []
     calc_all = []
+    case_rows = []
     with torch.no_grad():
         for batch in rows:
             image = torch.as_tensor(batch["image"], dtype=torch.float32, device=device)
@@ -102,9 +109,22 @@ def evaluate_classifier(model, split: str, *, batches=None, threshold: float | N
             chunks.append(logits.cpu())
             sol_all.extend(_as_list(batch["solidity"]))
             calc_all.extend(_as_list(batch["calcification"]))
+            if predictions_path is not None:
+                if logits.shape[0] != 1 or "uid" not in batch or "patient" not in batch:
+                    raise ValueError("saved predictions require one identified validation nodule per batch")
+                case_rows.append({
+                    "nodule_uid": batch["uid"], "patient_id": batch["patient"],
+                    "solidity": str(batch["solidity"]), "calcification": str(batch["calcification"]),
+                    "logits": chunks[-1][0].tolist(),
+                })
     if not chunks:
         raise RuntimeError(f"no classifier cases for split {split!r}")
-    return summarize(torch.cat(chunks, dim=0), sol_all, calc_all, threshold=threshold)
+    metrics = summarize(torch.cat(chunks, dim=0), sol_all, calc_all, threshold=threshold)
+    if predictions_path is not None:
+        temporary = predictions_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(case_rows, allow_nan=False) + "\n", encoding="utf-8")
+        temporary.replace(predictions_path)
+    return metrics
 
 
 def _as_list(value) -> list:

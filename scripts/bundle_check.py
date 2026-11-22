@@ -55,32 +55,43 @@ def _upload(client, case, timeout):
     raise TimeoutError(f"inference exceeded {timeout}s")
 
 
-def _phantom_checks(mhd, dicom, truth):
+def _phantom_report(mhd, dicom, truth):
     from math import dist
+    from scipy.optimize import linear_sum_assignment
+    from scipy.spatial.distance import cdist
 
+    reports = (mhd["nodules"], dicom["nodules"])
     rows = []
     for sphere in truth["spheres"]:
         target = sphere["center_xyz_mm"]
         diameter = sphere["diameter_mm"]
-        if diameter == 6.0:
-            continue
-        nearest = [min(report["nodules"], key=lambda row: dist(row["position_mm"], target), default=None)
-                   for report in (mhd, dicom)]
-        if any(row is None or row["diameter_mean_mm"] is None for row in nearest):
-            raise RuntimeError(f"new phantom sphere absent: {sphere['name']}")
-        errors = [dist(row["position_mm"], target) for row in nearest]
-        miss = [abs(row["diameter_mean_mm"] - diameter) for row in nearest]
-        agreement = dist(nearest[0]["position_mm"], nearest[1]["position_mm"])
-        rows.append({"sphere": sphere["name"], "centre_errors_mm": errors, "diameter_errors_mm": miss,
-                     "mhd_dicom_difference_mm": agreement})
-        if max(errors) > 2 or max(miss) > 1.5 or agreement > 0.5:
-            raise RuntimeError(f"new phantom geometry gate failed: {rows[-1]}")
-    if len(mhd["nodules"]) != len(dicom["nodules"]):
-        raise RuntimeError("new phantom formats returned different nodule counts")
-    for row in mhd["nodules"]:
-        if min((dist(row["position_mm"], match["position_mm"]) for match in dicom["nodules"]), default=1) > 0.5:
-            raise RuntimeError("new phantom has an unmatched DICOM and MHD finding")
-    return rows
+        nearest = [min(nodules, key=lambda row: dist(row["position_mm"], target), default=None)
+                   for nodules in reports]
+        errors = [dist(row["position_mm"], target) if row else None for row in nearest]
+        miss = [abs(row["diameter_mean_mm"] - diameter) if row and row["diameter_mean_mm"] is not None else None
+                for row in nearest]
+        agreement = dist(*(row["position_mm"] for row in nearest)) if all(nearest) else None
+        rows.append({"sphere": sphere["name"], "diameter_mm": diameter, "centre_errors_mm": errors,
+                     "diameter_errors_mm": miss, "mhd_dicom_difference_mm": agreement})
+    required = [row for row in rows if row["diameter_mm"] in (8.0, 12.0)]
+    geometry = len(required) == 2 and all(
+        all(value is not None and value <= limit for value in row[field])
+        for row in required for field, limit in (("centre_errors_mm", 2.0), ("diameter_errors_mm", 1.5))
+    )
+    cross_format = len(reports[0]) == len(reports[1])
+    if cross_format and reports[0]:
+        positions = [[row["position_mm"] for row in nodules] for nodules in reports]
+        outside_tolerance = cdist(*positions) > 0.5
+        left, right = linear_sum_assignment(outside_tolerance)
+        cross_format = not bool(outside_tolerance[left, right].any())
+    return {"phantom_geometry": geometry, "dicom_mhd_agreement": cross_format, "sphere_errors": rows}
+
+
+def _phantom_checks(mhd, dicom, truth):
+    report = _phantom_report(mhd, dicom, truth)
+    if not report["phantom_geometry"] or not report["dicom_mhd_agreement"]:
+        raise RuntimeError(f"new phantom gate failed: {report}")
+    return report["sphere_errors"]
 
 
 def check(bundle: Path, validation_scan: Path, validation_series_uid: str, timeout: int) -> dict:
@@ -110,9 +121,12 @@ def check(bundle: Path, validation_scan: Path, validation_series_uid: str, timeo
             raise ValueError(f"unverified bundled weight: {name}")
 
     venv_dir = bundle / ".venv"
-    venv.EnvBuilder(with_pip=True, system_site_packages=True).create(venv_dir)
+    venv.EnvBuilder(with_pip=True).create(venv_dir)
     interpreter = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    subprocess.run([str(interpreter), "-m", "pip", "install", "-r", "requirements.txt"], cwd=bundle, check=True)
+    pip = [str(interpreter), "-m", "pip", "install"]
+    subprocess.run([*pip, "--index-url", "https://download.pytorch.org/whl/cpu", "torch==2.15.0+cpu"],
+                   cwd=bundle, check=True)
+    subprocess.run([*pip, "-r", "requirements.txt", "monai==1.6.1"], cwd=bundle, check=True)
     env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LUNGSCOPE_")}
     env.update(PYTHONPATH=str(bundle / "src"), PYTHONUNBUFFERED="1")
     for variable, folder in (

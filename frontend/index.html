@@ -19,6 +19,7 @@
 progress{width:100%;accent-color:#34619b}.barrow{display:grid;grid-template-columns:44px 1fr 64px;align-items:center;gap:8px}#report-notes{white-space:pre-wrap}
 @media(max-width:560px){.upload-panel{grid-template-columns:1fr}.upload-panel .btn{justify-self:start}}
 @media print{.print-panes{max-width:420px;break-inside:avoid}.print-panes img{print-color-adjust:exact}}
+@media print{body:not(.report-ready) #report{display:none!important}}
 </style>
 </head>
 <body>
@@ -106,11 +107,11 @@ async function loadNodules(id) {
   setCase(result.nodules,id);
 }
 
-function setCase(rows,id) {
+function setCase(rows,id,ready=true) {
   nodules=rows;
   selected=0;
   scanId=id;
-  caseReady=true;
+  caseReady=ready;
   for (const control of ['name','age','smoking','years','cigs','quit','exam','risk','doctor','id','notes']) $(control).value='';
   $('prior').value='none';
   $('eligibility').checked=false;
@@ -297,6 +298,7 @@ function renderVerify() {
 
 function invalidateReview() {
   approved=false;
+  document.body.classList.remove('report-ready');
   $('approval-status').textContent='Awaiting review';
   $('print-report').disabled=true;
 }
@@ -330,6 +332,7 @@ async function renderReport() {
     Object.entries(caseInfo.model_versions).map(([task,id])=>`${task} ${id}`).join(' · '):
     mode==='demo'?'Synthetic sample case':'';
   const section=$('report-images');
+  document.body.classList.remove('report-ready');
   section.replaceChildren();
   reportUrls.forEach(url=>URL.revokeObjectURL(url)); reportUrls=[];
   $('print-report').disabled=true;
@@ -355,7 +358,10 @@ async function renderReport() {
       section.append(caption,row);
     }
     await Promise.all([...section.querySelectorAll('img')].map(img=>img.decode()));
-    if(version===reportSequence && approved) $('print-report').disabled=false;
+    if(version===reportSequence && approved) {
+      $('print-report').disabled=false;
+      document.body.classList.add('report-ready');
+    }
   } catch(error) {
     if(version===reportSequence) section.textContent='Could not load report images: '+error.message;
   }
@@ -423,6 +429,8 @@ for(const id of ['name','age','smoking','years','cigs','quit','exam','risk','pri
 $('upload').addEventListener('submit',async event=>{
   event.preventDefault();
   const files=$('scan-files').files;
+  caseInfo=null;
+  setCase([],null,false);
   $('analyze').disabled=true;
   $('job-status').textContent='Uploading scan…';
   try {

@@ -12,14 +12,12 @@ from pathlib import Path
 import torch
 
 from lungscope.data.detector_shards import sha256_file
-from lungscope.eval.cls_metrics import evaluate_classifier
 from lungscope.eval.seg_metrics import evaluate_segmenter
-from lungscope.models.classifier import build_classifier
 from lungscope.models.segmenter import build_segmenter
 from lungscope.settings import get_settings
 from lungscope.train import classifier, segmenter
 from lungscope.train.common import _rclone_copyto, load_yaml, training_device
-from lungscope.train.nodule_data import classifier_input, load_nodule_record, nodule_records
+from lungscope.train.nodule_data import load_nodule_record, nodule_records
 
 
 def _serializable(value):
@@ -49,21 +47,16 @@ def evaluate_best(task, config, checkpoint):
             shift_mm=5.0, dice_only=True, **options,
         )
         metrics = {**normal, "shift_5mm_dice": shifted["dice"], "shift_5mm_dice_drop": normal["dice"] - shifted["dice"]}
+        validation_seconds = time.perf_counter() - start
     else:
-        model = build_classifier(config["arch_args"]).to(device)
-        model.load_state_dict(state["state_dict"], strict=True)
-        rows = nodule_records("val")
-        start = time.perf_counter()
-        metrics = evaluate_classifier(model, "val", batches=(
-            {**row, "image": classifier_input(load_nodule_record(row)["image"],
-                                              config["windows"], config["input_size"])}
-            for row in rows
-        ), threshold=None)
+        metrics = state["metrics"]["validation"]
+        timing = checkpoint.parent / f"validation-epoch-{state['metrics']['epoch']:03d}.timing.json"
+        validation_seconds = json.loads(timing.read_text(encoding="utf-8"))["seconds"] if timing.is_file() else None
     return {
         "run_name": config["run_name"], "recipe": config["recipe"], "offline": config["use_offline_aug"],
         "checkpoint_sha256": sha256_file(checkpoint), "checkpoint_bytes": checkpoint.stat().st_size,
         "selected_epoch": state["metrics"]["epoch"], "selected_step": state["step"],
-        "validation_seconds": time.perf_counter() - start, "metrics": _serializable(metrics),
+        "validation_seconds": validation_seconds, "metrics": _serializable(metrics),
     }
 
 
@@ -82,6 +75,12 @@ def main(argv=None):
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--lambda-ce", type=float, help="explicit CE weight for a distinct segmenter trial")
+    parser.add_argument("--positive-weight", type=float, help="positive BCE weight for a distinct segmenter trial")
+    parser.add_argument("--dice-squared", action="store_true", help="square the Dice denominator terms for a segmenter trial")
+    parser.add_argument("--evaluation-normalization", choices=("running", "per_crop"))
+    parser.add_argument("--focused-loss-size", type=int, help="segmenter experiment with a supplemental centre loss")
+    parser.add_argument("--balance-exponent", type=float, help="classifier weighting and sampling exponent")
+    parser.add_argument("--learning-rate", type=float)
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.run_name):
         raise ValueError("experiment run names need letters, digits, hyphens or underscores")
@@ -97,6 +96,30 @@ def main(argv=None):
         if args.task != "segmenter" or args.lambda_ce <= 0:
             raise ValueError("--lambda-ce must be positive and applies to the segmenter")
         cfg["lambda_ce"] = args.lambda_ce
+    if args.positive_weight is not None:
+        if args.task != "segmenter" or not math.isfinite(args.positive_weight) or args.positive_weight <= 0:
+            raise ValueError("--positive-weight must be finite, positive and segmenter-only")
+        cfg["positive_weight"] = args.positive_weight
+    if args.dice_squared:
+        if args.task != "segmenter":
+            raise ValueError("--dice-squared applies to the segmenter")
+        cfg["dice_squared"] = True
+    if args.evaluation_normalization is not None:
+        if args.task != "classifier":
+            raise ValueError("--evaluation-normalization applies to the classifier")
+        cfg["arch_args"]["evaluation_normalization"] = args.evaluation_normalization
+    if args.focused_loss_size is not None:
+        if args.task != "segmenter" or args.focused_loss_size <= 0:
+            raise ValueError("--focused-loss-size requires a positive segmenter crop size")
+        cfg["focused_loss_size"] = args.focused_loss_size
+    if args.balance_exponent is not None:
+        if args.task != "classifier" or not 0 < args.balance_exponent <= 1:
+            raise ValueError("--balance-exponent applies to the classifier and must be in (0, 1]")
+        cfg["balance_exponent"] = args.balance_exponent
+    if args.learning_rate is not None:
+        if not math.isfinite(args.learning_rate) or args.learning_rate <= 0:
+            raise ValueError("--learning-rate must be finite and positive")
+        cfg["lr"] = args.learning_rate
     directory = get_settings().runs_dir / args.run_name
     directory.mkdir(parents=True, exist_ok=True)
     config_path = directory / "experiment.json"

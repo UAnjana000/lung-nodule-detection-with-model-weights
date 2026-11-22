@@ -141,8 +141,11 @@ def main(argv=None):
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--count", default=3, type=int)
+    parser.add_argument("--amp", action="store_true")
     args = parser.parse_args(argv)
     cfg = load_yaml(Path(f"configs/{args.task}.yaml"))
+    if args.amp:
+        cfg["amp"] = True
     if args.task == "detector":
         report = detector_preparation(args.cache_dir, cfg, args.count)
     else:

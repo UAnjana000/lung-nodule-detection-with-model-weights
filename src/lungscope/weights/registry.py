@@ -68,7 +68,7 @@ def load_weights(model_name: str, version: str = "active"):
     architecture = entry["architecture"]
     if architecture["builder"] != _BUILDERS[model_name]:
         raise ValueError(f"unexpected architecture builder for {model_name}")
-    model = _call_builder(str(architecture["builder"]), dict(architecture.get("arch_args") or {}))
+    model = _call_builder(model_name, dict(architecture.get("arch_args") or {}))
     blob = torch.load(pt_path, map_location="cpu", weights_only=True)
     state = blob["state_dict"] if isinstance(blob, dict) and "state_dict" in blob else blob
     _load_state(model, state)

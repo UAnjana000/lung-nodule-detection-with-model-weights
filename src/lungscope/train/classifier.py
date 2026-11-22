@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import time
 from pathlib import Path
 
 import numpy as np
@@ -163,7 +165,9 @@ def train(
             raise ValueError("classifier overfit needs original, unaugmented training cases")
         records = overfit_cohort(records, seed)
     validation = records if overfit else nodule_records("val")
-    records, sampling, weights, counts = fit_training_labels(records)
+    records, sampling, weights, counts = fit_training_labels(
+        records, balance_exponent=float(cfg.get("balance_exponent", 1.0)),
+    )
     transform = OnlineNoduleTransform("classifier", cfg["recipe"], seed)
     run = EpochRun(
         "classifier", cfg, model, opt, [records, validation, transform.configuration],
@@ -219,13 +223,22 @@ def train(
                    "epoch_updates": len(indices) - skipped, "amp_skipped": skipped, "class_counts": counts}
         score = None
         if epoch % interval == 0 or epoch == epochs:
+            started = time.perf_counter()
+            predictions = run.directory / f"validation-epoch-{epoch:03d}.json"
             val = evaluate_classifier(
                 model, "train" if overfit else "val", batches=validation_batches(),
                 threshold=0.5 if overfit else None,
+                predictions_path=predictions if not overfit else None,
             )
             if val["calc_auroc"] is None:
                 raise RuntimeError("classifier validation requires both calcification classes")
             metrics["validation"] = val
+            elapsed = time.perf_counter() - started
+            (run.directory / f"validation-epoch-{epoch:03d}.timing.json").write_text(
+                json.dumps({"seconds": elapsed}) + "\n", encoding="utf-8",
+            )
+            if not overfit:
+                metrics["validation_predictions"] = predictions.name
             if overfit:
                 sol_accuracy = sum(val["confusion_matrix"][i][i] for i in range(3)) / 16
                 score = (min(sol_accuracy, val["calc_accuracy"]), sol_accuracy + val["calc_accuracy"])
@@ -236,8 +249,10 @@ def train(
     return {**run.metrics, "steps": run.step}
 
 
-def fit_training_labels(records):
+def fit_training_labels(records, *, balance_exponent=1.0):
     """Fit class weights on original train labels and sample both labelled heads."""
+    if not 0 < balance_exponent <= 1:
+        raise ValueError("classifier balance exponent must be in (0, 1]")
     kinds = ("solidity", "calcification")
     targets = [encode_batch([row[kind] for row in records], kind, len(records))[0].numpy() for kind in kinds]
     original = np.array([not row["offline"] for row in records])
@@ -248,14 +263,15 @@ def fit_training_labels(records):
     if any((count == 0).any() for count in counts):
         raise RuntimeError("classifier train split is missing a task class")
     weights = {
-        "solidity": (counts[0].sum() / (len(counts[0]) * counts[0])).tolist(),
-        "calcification": float(counts[1][0] / counts[1][1]),
+        "solidity": ((counts[0].sum() / (len(counts[0]) * counts[0])) ** balance_exponent).tolist(),
+        "calcification": float((counts[1][0] / counts[1][1]) ** balance_exponent),
     }
     sampling = np.zeros(len(records))
     for target, classes in zip(targets, (3, 2)):
         valid = target >= 0
         frequency = np.bincount(target[valid], minlength=classes)
-        sampling[valid] += 1.0 / (classes * frequency[target[valid]])
+        mass = np.power(frequency[target[valid]].astype(float), -balance_exponent)
+        sampling[valid] += mass / mass.sum()
     keep = sampling > 0
     retained = [row for row, good in zip(records, keep) if good]
     print(f"CLASSIFIER_LABEL_COVERAGE retained={len(retained)} of {len(records)}", flush=True)

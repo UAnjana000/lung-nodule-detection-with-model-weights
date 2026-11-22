@@ -84,10 +84,23 @@ def train(
         "segmenter", cfg, model, opt, [records, validation, transform.configuration],
         resume=resume, scheduler=scheduler, scaler=scaler,
     )
-    loss_fn = DiceCELoss(sigmoid=True, lambda_ce=float(cfg.get("lambda_ce", 1.0)))
+    positive_weight = cfg.get("positive_weight")
+    loss_fn = DiceCELoss(
+        sigmoid=True, lambda_ce=float(cfg.get("lambda_ce", 1.0)),
+        squared_pred=bool(cfg.get("dice_squared", False)),
+        weight=torch.tensor([float(positive_weight)], device=device) if positive_weight is not None else None,
+    )
     window = tuple(cfg.get("window", [-1000.0, 400.0]))
     jitter = 0.0 if overfit else float(cfg.get("jitter_mm", 8.0))
     out = int(cfg.get("input_size", 96))
+    focus_size = int(cfg.get("focused_loss_size", 0))
+    focused_slice = None
+    if focus_size:
+        if not 0 < focus_size < out or (out - focus_size) % 2:
+            raise ValueError("focused loss must use a symmetrically centred subvolume")
+        offset = (out - focus_size) // 2
+        focused_slice = (slice(None), slice(None), *(slice(offset, offset + focus_size),) * 3)
+        focused_loss = DiceCELoss(sigmoid=True)
     updates = int(cfg.get("updates_per_epoch", len(records)))
     interval = int(cfg.get("validate_every", 1))
     patience = int(cfg.get("patience", epochs))
@@ -116,6 +129,8 @@ def train(
             with torch.autocast(device.type, enabled=amp):
                 logits = model(inputs)
                 loss = loss_fn(logits.float(), target)
+                if focused_slice is not None:
+                    loss = loss + focused_loss(logits[focused_slice].float(), target[focused_slice])
             value, applied = update_parameters(loss, opt, scaler, inspect=run.step == 0)
             if run.step == 0 and applied:
                 print(f"TRAIN_UPDATE segmenter {inputs.device} {tuple(inputs.shape)} "

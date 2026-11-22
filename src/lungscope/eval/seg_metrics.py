@@ -40,15 +40,14 @@ def crop_with_jitter(image: np.ndarray, mask: np.ndarray, out: int, jitter_mm: f
     """
     image = np.asarray(image)
     mask = np.asarray(mask)
-    half = out // 2
+    if image.ndim != 3 or image.shape != mask.shape or not 0 < out <= min(image.shape):
+        raise ValueError("jitter needs aligned 3D image and mask arrays that contain the crop")
+    max_start = np.asarray(image.shape) - out
     limit = int(round(jitter_mm / spacing_mm))
-    centre = np.array([axis // 2 for axis in image.shape], dtype=int)
+    start = max_start // 2
     if limit:
-        centre = centre + rng.integers(-limit, limit + 1, size=3)
-    low = half
-    high = np.array(image.shape) - half
-    centre = np.clip(centre, low, high - 1)
-    slices = tuple(slice(int(c) - half, int(c) + half) for c in centre)
+        start = start + rng.integers(-limit, limit + 1, size=3)
+    slices = tuple(slice(offset, offset + out) for offset in np.clip(start, 0, max_start))
     return image[slices], mask[slices]
 
 

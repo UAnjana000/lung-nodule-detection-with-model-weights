@@ -9,6 +9,16 @@ from __future__ import annotations
 import torch
 from monai.networks.nets import resnet18
 from torch import nn
+from torch.nn.functional import instance_norm
+
+
+class PerCropEvalBatchNorm3d(nn.BatchNorm3d):
+    """Retain the training BN path and normalize each crop independently at evaluation."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.training:
+            return super().forward(x)
+        return instance_norm(x, weight=self.weight, bias=self.bias, eps=self.eps)
 
 
 def build_classifier(arch_args: dict | None = None) -> nn.Module:
@@ -20,12 +30,23 @@ def build_classifier(arch_args: dict | None = None) -> nn.Module:
         "conv1_t_stride": (1, 1, 1),
         "pretrained": False,
     }
-    for key, value in dict(arch_args or {}).items():
+    overrides = dict(arch_args or {})
+    normalization = overrides.pop("evaluation_normalization", "running")
+    if normalization not in {"running", "per_crop"}:
+        raise ValueError("unsupported classifier evaluation normalization")
+    for key, value in overrides.items():
         if key == "conv1_t_stride" and isinstance(value, list):
             value = tuple(int(v) for v in value)
         args[key] = value
     model = resnet18(**args)
     model.maxpool = nn.Identity()
+    if normalization == "per_crop":
+        for parent in model.modules():
+            for name, layer in parent.named_children():
+                if type(layer) is nn.BatchNorm3d:
+                    replacement = PerCropEvalBatchNorm3d(layer.num_features, eps=layer.eps, momentum=layer.momentum)
+                    replacement.load_state_dict(layer.state_dict())
+                    setattr(parent, name, replacement)
     return model
 
 

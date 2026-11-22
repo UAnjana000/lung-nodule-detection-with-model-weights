@@ -135,6 +135,10 @@ def evaluate_pipeline(
 ) -> dict:
     if split not in {"val", "test"}:
         raise ValueError("end-to-end evaluation supports validation and the final held-out run")
+    if split == "test" and (
+        not allow_test or validation_receipt is None or final_ledger is None or max_scans is not None
+    ):
+        raise PermissionError("final held-out evaluation requires full validation and a durable ledger")
     settings = get_settings()
     pipeline = Pipeline.load()
     identity = {
@@ -147,8 +151,6 @@ def evaluate_pipeline(
     }
     output = Path(output).resolve()
     if split == "test":
-        if not allow_test or validation_receipt is None or final_ledger is None or max_scans is not None:
-            raise PermissionError("final held-out evaluation requires full validation and a durable ledger")
         validation = json.loads(Path(validation_receipt).read_text(encoding="utf-8"))
         prerequisite = validation.get("acceptance", {})
         if (validation.get("split") != "val" or validation.get("max_scans") is not None
