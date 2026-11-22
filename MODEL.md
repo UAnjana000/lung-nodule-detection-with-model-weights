@@ -30,6 +30,7 @@ Live session memory. Read this before touching code. Keep under 300 lines; appen
 - Codex usage reset: no use recorded. The user reported 87% on 2026-11-22 and asked to set the reset rule aside for now.
 - Step 15 visual comparison answered **Yes, approve the visual layout** for the running synthetic preview at `http://localhost:8000/?demo=1`. Browser and API fixture checks are in `docs/EVALUATION.md`. Trained-weight browser uploads and the final bundle remain unverified.
 - At **09:30 IST**, Colab independently confirmed **81.52 units, 0 assignments, 0.00/hr**. The online segmenter generation reached 508 applied updates and held its best validation Dice of **0.173089** at the epoch-1 boundary. Supervisors **27380** and **31008** remained live for the offline segmenter and 2³ classifier follow-up. The separate offline/PDF browser check ended because Windows Computer Use could not verify the native browser URL. The temporary port 8016 static server was stopped. The two existing previews were left running. Saved-PDF and backend-stopped browser checks are unverified.
+- At **09:32 IST**, the in-app browser verified the static synthetic dashboard after its only listener on port 8016 had stopped. Selection, coronal plane and the calcification target updated all linked images and measurements. Browser and listener evidence is in `docs/EVALUATION.md` and `runs/recovery-20261122/dashboard-static-qa/`. A saved PDF remains unverified.
 
 ## Historical execution plan (Stages A to E)
 

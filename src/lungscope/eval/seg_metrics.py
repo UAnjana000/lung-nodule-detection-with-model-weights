@@ -193,6 +193,8 @@ def iter_segmenter_cases(split: str):
             continue
         yield {
             "nodule_uid": str(row.nodule_uid),
+            "uid": str(row.nodule_uid),
+            "patient": str(row.patient_id),
             "image": np.asarray(payload["image"]),
             "mask": np.asarray(payload["mask"]),
             "spacing_xyz": tuple(float(v) for v in np.asarray(payload["spacing_xyz"]).reshape(-1)[:3]),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 import torch
 from torch import nn
 
@@ -72,3 +73,24 @@ def test_tiny_segmenter_loss_falls() -> None:
     losses = _tiny_steps(4)
     assert all(np.isfinite(value) for value in losses)
     assert losses[-1] < losses[0]
+
+
+def test_default_segmenter_cases_can_be_saved_with_cohort_identity(monkeypatch, tmp_path) -> None:
+    import json
+
+    from lungscope.data import splits
+    from lungscope.preprocess import pipeline
+
+    shape = (8, 8, 8)
+    monkeypatch.setattr(splits, "load_split", lambda _: pd.DataFrame({"patient_id": ["patient-1"]}))
+    monkeypatch.setattr(pipeline, "load_nodules", lambda: pd.DataFrame({
+        "patient_id": ["patient-1", "other"], "nodule_uid": ["nodule-1", "other"],
+    }))
+    monkeypatch.setattr(pipeline, "load_nodule_cache", lambda _: {
+        "image": np.zeros(shape), "mask": np.ones(shape), "spacing_xyz": (1.0, 1.0, 1.0),
+    })
+    output = tmp_path / "scores.json"
+    evaluate_segmenter(nn.Identity(), "val", input_size=8, dice_only=True, scores_path=output)
+    assert json.loads(output.read_text(encoding="utf-8")) == [
+        {"dice": 1.0, "nodule_uid": "nodule-1", "patient_id": "patient-1"},
+    ]

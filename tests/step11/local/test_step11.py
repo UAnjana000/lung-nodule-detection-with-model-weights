@@ -60,3 +60,31 @@ def test_masked_loss_one_present_label_has_a_gradient() -> None:
     assert float(loss.detach()) > 0.0
     loss.backward()
     assert any(param.grad is not None and float(param.grad.abs().sum()) > 0 for param in model.parameters())
+
+
+def test_default_classifier_cases_can_be_saved_with_cohort_identity(monkeypatch, tmp_path) -> None:
+    import json
+
+    import numpy as np
+    import pandas as pd
+
+    from lungscope.data import splits
+    from lungscope.eval.cls_metrics import evaluate_classifier
+    from lungscope.preprocess import pipeline
+
+    class FixedClassifier(torch.nn.Module):
+        def forward(self, inputs):
+            return torch.tensor([[0.0, 0.0, 5.0, -5.0]], device=inputs.device)
+
+    monkeypatch.setattr(splits, "load_split", lambda _: pd.DataFrame({"patient_id": ["patient-1"]}))
+    monkeypatch.setattr(pipeline, "load_nodules", lambda: pd.DataFrame({
+        "patient_id": ["patient-1", "other"], "nodule_uid": ["nodule-1", "other"],
+        "solidity": ["solid", "ggo"], "calcification": ["absent", "present"],
+    }))
+    monkeypatch.setattr(pipeline, "load_nodule_cache", lambda _: {"image": np.zeros((64, 64, 64))})
+    output = tmp_path / "predictions.json"
+    evaluate_classifier(FixedClassifier(), "val", predictions_path=output)
+    assert json.loads(output.read_text(encoding="utf-8")) == [
+        {"nodule_uid": "nodule-1", "patient_id": "patient-1", "solidity": "solid",
+         "calcification": "absent", "logits": [0.0, 0.0, 5.0, -5.0]},
+    ]

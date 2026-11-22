@@ -154,6 +154,8 @@ def _iter_classifier_batches(split: str):
         narrow = window_unit(center_crop(image, 64), -200.0, 1500.0)
         stacked = np.stack([wide, narrow], axis=0)
         yield {
+            "uid": str(row.nodule_uid),
+            "patient": str(row.patient_id),
             "image": stacked,
             "solidity": getattr(row, "solidity", None),
             "calcification": getattr(row, "calcification", None),
