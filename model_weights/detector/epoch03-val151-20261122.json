@@ -1,0 +1,93 @@
+{
+  "sha256": "c9b088051343b2e2936bf148c14597cf30b014567be93fffb9ee43329b99a239",
+  "created": "2026-11-22",
+  "architecture": {
+    "builder": "lungscope.models.detector.build_detector",
+    "arch_args": {
+      "backbone": "resnet50",
+      "num_classes": 1,
+      "n_input_channels": 1,
+      "returned_layers": [
+        1,
+        2
+      ],
+      "feature_map_scales": [
+        1,
+        2,
+        4
+      ],
+      "conv1_t_stride": [
+        2,
+        2,
+        1
+      ],
+      "conv1_t_size": [
+        7,
+        7,
+        7
+      ],
+      "size_divisible": [
+        16,
+        16,
+        8
+      ],
+      "base_anchor_shapes": [
+        [
+          6,
+          8,
+          4
+        ],
+        [
+          8,
+          6,
+          5
+        ],
+        [
+          10,
+          10,
+          6
+        ]
+      ]
+    }
+  },
+  "preprocessing": {
+    "spacing_xyz": [
+      0.703125,
+      0.703125,
+      1.25
+    ],
+    "window": [
+      -1024.0,
+      300.0
+    ]
+  },
+  "thresholds": {
+    "score": 0.02
+  },
+  "trained_on": "Frozen train split. Archived historical 3 of 50 epochs, 1593 updates, original patch path without recorded online mix or true negatives.",
+  "drive_path": "gdrive:lungscope/runs/detector/gate-e/best.pt",
+  "evaluation_id": "3f75f33e51855b6d9cd31673e01080b2128f13204bdfd05cc02f85b1b2edaaec",
+  "source_sha256": "be74f60331d4858f2d70fc89c08a01e26144d609e30b70711393fd189cdec8f0",
+  "code_sha256": "049c79de03e0a3f009381a5e7891f33427d89d958fdf6a70113939690c809f3e",
+  "metrics": {
+    "froc_sensitivity_at_1_fp": 0.9386792452830188,
+    "baseline_at_1_fp": 0.9150943396226415,
+    "froc": {
+      "0.125": 0.5141509433962265,
+      "0.25": 0.7216981132075472,
+      "0.5": 0.8820754716981132,
+      "1.0": 0.9386792452830188,
+      "2.0": 0.9669811320754716,
+      "4.0": 0.9811320754716981,
+      "8.0": 0.9905660377358491
+    },
+    "n_validation_scans": 151,
+    "n_validation_patients": 149,
+    "n_truths": 212,
+    "phantom_errors_mm": {
+      "solid_8mm": 2.1759968854658287,
+      "ground_glass_12mm": 1.410239477409157,
+      "calcified_6mm": 1.2854750158267765
+    }
+  }
+}

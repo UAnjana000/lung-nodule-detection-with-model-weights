@@ -41,10 +41,12 @@ def evaluate_best(task, config, checkpoint):
         options = {"input_size": config["input_size"], "window": config["window"]}
         normal = evaluate_segmenter(
             model, "val", cases=(load_nodule_record(row) for row in rows), **options,
+            scores_path=checkpoint.parent / "validation-cases.json",
         )
         shifted = evaluate_segmenter(
             model, "val", cases=(load_nodule_record(row) for row in rows),
             shift_mm=5.0, dice_only=True, **options,
+            scores_path=checkpoint.parent / "validation-shift5-cases.json",
         )
         metrics = {**normal, "shift_5mm_dice": shifted["dice"], "shift_5mm_dice_drop": normal["dice"] - shifted["dice"]}
         validation_seconds = time.perf_counter() - start
@@ -163,6 +165,9 @@ def main(argv=None):
     receipt = directory / "evaluation.json"
     receipt.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     _rclone_copyto(receipt, f"{remote}/evaluation.json")
+    if args.task == "segmenter" and args.phase != "overfit":
+        for name in ("validation-cases.json", "validation-shift5-cases.json"):
+            _rclone_copyto(directory / name, f"{remote}/{name}")
     print("NODULE_EXPERIMENT " + json.dumps(report), flush=True)
     return 1 if report.get("passed") is False else 0
 

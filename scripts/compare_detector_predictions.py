@@ -34,12 +34,12 @@ def _events(saved, truths, ignores, patient_by_scan, patients):
     return patient_indices.astype(int), is_tp.astype(bool), scores
 
 
-def _operating_point(events, patient_counts, n_scans, n_truth):
+def _operating_point(events, patient_counts, max_false_positives, n_truth):
     indices, is_tp, scores = events
     patient_weights = patient_counts[indices]
     fp = np.cumsum(patient_weights * ~is_tp)
     tp = np.cumsum(patient_weights * is_tp)
-    eligible = np.flatnonzero((fp <= n_scans) & (patient_weights > 0))
+    eligible = np.flatnonzero((fp <= max_false_positives) & (patient_weights > 0))
     return ((float(tp[eligible[-1]] / n_truth), float(scores[eligible[-1]])) if len(eligible) and n_truth
             else (0.0, None))
 
@@ -75,16 +75,24 @@ def compare(baseline, candidate, scans, nodules, replicates=2000):
                                minlength=len(patients))
     points = [_operating_point(event, np.ones(len(patients), dtype=int), len(uids), len(flat_truths)) for event in events]
     rng = np.random.default_rng(17)
+    rates = tables[0]["fp_per_scan"]
     differences = []
     for _ in range(replicates):
         weights = np.bincount(rng.integers(len(patients), size=len(patients)), minlength=len(patients))
-        counts = len(weights), int(weights @ scan_counts), int(weights @ truth_counts)
-        scores = [_operating_point(event, weights, counts[1], counts[2])[0] for event in events]
-        differences.append(scores[1] - scores[0])
+        scans_in_draw = int(weights @ scan_counts)
+        truths_in_draw = int(weights @ truth_counts)
+        deltas = []
+        for rate in rates:
+            limit = int(np.floor(rate * scans_in_draw + 1e-12))
+            scores = [_operating_point(event, weights, limit, truths_in_draw)[0] for event in events]
+            deltas.append(scores[1] - scores[0])
+        differences.append(deltas)
+    intervals = np.quantile(differences, [0.025, 0.975], axis=0).T.tolist()
     return {
         "baseline": tables[0], "candidate": tables[1], "validation_patients": len(patients),
         "prediction_identities": dict(zip(("baseline", "candidate"), ids)),
-        "confidence_interval_95_candidate_minus_baseline": np.quantile(differences, [0.025, 0.975]).tolist(),
+        "confidence_interval_95_candidate_minus_baseline": intervals[rates.index(1.0)],
+        "confidence_intervals_95_by_fp_per_scan": dict(zip(rates, intervals)),
         "paired_patient_bootstraps": replicates, "seed": 17,
         "last_score_at_max_1fp_sensitivity": {"baseline": points[0][1], "candidate": points[1][1]},
     }

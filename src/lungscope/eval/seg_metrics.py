@@ -6,6 +6,7 @@ crop's own ``Roi``, so a spacing bug cannot hide inside this module.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -117,7 +118,7 @@ def _mean(rows: list[dict], key: str) -> float:
 
 def evaluate_segmenter(
     model, split: str, *, cases=None, input_size: int = 96, window=(-1000.0, 400.0),
-    shift_mm: float = 0.0, dice_only: bool = False,
+    shift_mm: float = 0.0, dice_only: bool = False, scores_path: Path | None = None,
 ) -> dict:
     """Score ``model`` on one split.
 
@@ -146,18 +147,18 @@ def evaluate_segmenter(
             if dice_only:
                 true = mask != 0
                 size = int(pred.sum() + true.sum())
-                scored.append({"dice": 2.0 * (pred & true).sum() / size if size else 1.0})
-                continue
-            scored.append(
-                pair_metrics(
-                    pred,
-                    mask,
-                    spacing,
-                    case.get("origin_xyz", (0.0, 0.0, 0.0)),
-                )
-            )
+                row = {"dice": float(2.0 * (pred & true).sum() / size) if size else 1.0}
+            else:
+                row = pair_metrics(pred, mask, spacing, case.get("origin_xyz", (0.0, 0.0, 0.0)))
+            if scores_path is not None:
+                row.update(nodule_uid=str(case["uid"]), patient_id=str(case["patient"]))
+            scored.append(row)
     if not scored:
         raise RuntimeError(f"no segmenter cases for split {split!r}")
+    if scores_path is not None:
+        temporary = scores_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(scored, allow_nan=False) + "\n", encoding="utf-8")
+        temporary.replace(scores_path)
     if dice_only:
         return {"n": len(scored), "dice": _mean(scored, "dice")}
     return {
