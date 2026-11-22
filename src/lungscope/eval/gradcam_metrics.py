@@ -9,8 +9,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from lungscope.eval.seg_metrics import center_crop
+from lungscope.eval.seg_metrics import center_crop, window_unit
 from lungscope.explain.gradcam import TARGETS, cam_inside_mask_ratio, classifier_cams
+from lungscope.measure.geometry import _largest_component
 from lungscope.models.classifier import build_classifier
 from lungscope.settings import get_settings
 from lungscope.train.nodule_data import classifier_input, load_nodule_record, nodule_records
@@ -24,6 +25,13 @@ def evaluate_gradcam(*, version="active", seed=17, device="cpu"):
     entry = block["versions"][version]
     model, preprocessing = load_weights("classifier", version)
     model.to(device).eval()
+    segmentation = manifest.get("segmenter")
+    segmenter = None
+    if segmentation:
+        segment_version = segmentation["active"]
+        segment_entry = segmentation["versions"][segment_version]
+        segmenter, segment_pre = load_weights("segmenter", segment_version)
+        segmenter.to(device).eval()
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(seed)
         randomized = build_classifier(entry["architecture"]["arch_args"]).to(device).eval()
@@ -56,7 +64,17 @@ def evaluate_gradcam(*, version="active", seed=17, device="cpu"):
         else:
             _, maps = classifier_cams(model, inputs, None)
             cam = next(iter(maps.values()))
-        ratio = cam_inside_mask_ratio(cam, mask, spacing)
+        reference_ratio = cam_inside_mask_ratio(cam, mask, spacing)
+        ratio = reference_ratio
+        if segmenter is not None:
+            image = center_crop(case["image"], int(segment_pre["input_size"]))
+            data = torch.as_tensor(window_unit(image, *segment_pre["window"]), device=device)[None, None]
+            threshold = float(segment_entry.get("thresholds", {}).get("mask", 0.5))
+            with torch.inference_mode():
+                prediction = segmenter(data).sigmoid()[0, 0].cpu().numpy() >= threshold
+            component = _largest_component(prediction)
+            clipped = center_crop(component, 64) if component is not None else np.zeros_like(mask)
+            ratio = cam_inside_mask_ratio(cam, clipped, spacing)
         # A constant map does not localize a peak.
         peak = np.unravel_index(cam.argmax(), cam.shape) if np.ptp(cam) else None
         centre = np.argwhere(mask).mean(axis=0)
@@ -64,15 +82,20 @@ def evaluate_gradcam(*, version="active", seed=17, device="cpu"):
         scores.append({
             "nodule_uid": record["uid"], "patient_id": record["patient"],
             "target": TARGETS[target] if offset == 0 else next(iter(maps)),
-            "inside_dilated_mask_ratio": ratio, "peak_distance_mm": distance,
+            "inside_dilated_mask_ratio": ratio, "inside_dilated_annotation_ratio": reference_ratio,
+            "peak_distance_mm": distance,
         })
     return {
         "weights_sha256": entry["sha256"], "version": version, "seed": seed,
+        "mask_source": "segmenter" if segmenter is not None else "annotation",
+        "segmenter_sha256": segment_entry["sha256"] if segmenter is not None else None,
         "n": len(scores), "patients": len({row["patient_id"] for row in scores}),
         "valid_four_target_maps_on_first_case": bool(valid_targets), "target_specific_on_first_case": target_specific,
         "randomized_weight_correlation": correlation,
         "randomization_gate": correlation is not None and correlation < 0.9,
         "median_cam_inside_mask_ratio": float(np.median([row["inside_dilated_mask_ratio"] for row in scores])),
+        "median_cam_inside_annotation_ratio": float(np.median([row["inside_dilated_annotation_ratio"] for row in scores])),
+        "nonconstant_predicted_class_maps": sum(row["peak_distance_mm"] is not None for row in scores),
         "peak_within_10_mm_share": float(np.mean([row["peak_distance_mm"] is not None
                                                  and row["peak_distance_mm"] <= 10 for row in scores])),
         "cases": scores,

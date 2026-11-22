@@ -21,6 +21,21 @@ class PerCropEvalBatchNorm3d(nn.BatchNorm3d):
         return instance_norm(x, weight=self.weight, bias=self.bias, eps=self.eps)
 
 
+class CenterFeaturePool(nn.Module):
+    """Average a central cube from the 8³ layer4 feature map."""
+
+    def __init__(self, size: int):
+        super().__init__()
+        self.size = size
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        if any(axis < self.size for axis in features.shape[-3:]):
+            raise ValueError("classifier crop is too small for centered feature pooling")
+        starts = [(axis - self.size) // 2 for axis in features.shape[-3:]]
+        slices = tuple(slice(start, start + self.size) for start in starts)
+        return features[(..., *slices)].mean(dim=(2, 3, 4), keepdim=True)
+
+
 def build_classifier(arch_args: dict | None = None) -> nn.Module:
     """MONAI 3D ``resnet18`` with two input channels and a ``Linear(512, 4)`` head."""
     args = {
@@ -32,6 +47,7 @@ def build_classifier(arch_args: dict | None = None) -> nn.Module:
     }
     overrides = dict(arch_args or {})
     normalization = overrides.pop("evaluation_normalization", "running")
+    pooled_size = overrides.pop("pooled_feature_size", None)
     if normalization not in {"running", "per_crop"}:
         raise ValueError("unsupported classifier evaluation normalization")
     for key, value in overrides.items():
@@ -40,6 +56,10 @@ def build_classifier(arch_args: dict | None = None) -> nn.Module:
         args[key] = value
     model = resnet18(**args)
     model.maxpool = nn.Identity()
+    if pooled_size is not None:
+        if not isinstance(pooled_size, int) or not 1 <= pooled_size <= 8:
+            raise ValueError("classifier pooled feature size must be between one and eight")
+        model.avgpool = CenterFeaturePool(pooled_size)
     if normalization == "per_crop":
         for parent in model.modules():
             for name, layer in parent.named_children():

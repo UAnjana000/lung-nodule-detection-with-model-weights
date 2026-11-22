@@ -79,6 +79,7 @@ def main(argv=None):
     parser.add_argument("--dice-squared", action="store_true", help="square the Dice denominator terms for a segmenter trial")
     parser.add_argument("--foreground-prior", type=float, help="segmenter output bias initialization probability")
     parser.add_argument("--evaluation-normalization", choices=("running", "per_crop"))
+    parser.add_argument("--pooled-feature-size", type=int, help="centered layer4 pooling width for a classifier trial")
     parser.add_argument("--focused-loss-size", type=int, help="segmenter experiment with a supplemental centre loss")
     parser.add_argument("--balance-exponent", type=float, help="classifier weighting and sampling exponent")
     parser.add_argument("--learning-rate", type=float)
@@ -113,6 +114,10 @@ def main(argv=None):
         if args.task != "classifier":
             raise ValueError("--evaluation-normalization applies to the classifier")
         cfg["arch_args"]["evaluation_normalization"] = args.evaluation_normalization
+    if args.pooled_feature_size is not None:
+        if args.task != "classifier" or not 1 <= args.pooled_feature_size <= 8:
+            raise ValueError("--pooled-feature-size requires a classifier pooling width between one and eight")
+        cfg["arch_args"]["pooled_feature_size"] = args.pooled_feature_size
     if args.focused_loss_size is not None:
         if args.task != "segmenter" or args.focused_loss_size <= 0:
             raise ValueError("--focused-loss-size requires a positive segmenter crop size")

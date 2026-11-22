@@ -63,6 +63,7 @@ const mode = new URLSearchParams(location.search).get('demo') === '1' ? 'demo' :
 const names = {solid:'Solid', part_solid:'Part-solid', ggo:'Ground-glass', calcification:'Calcification'};
 const axes = {axial:0, coronal:1, sagittal:2};
 const layers = ['ct','mask','cam'];
+const localId = /^[0-9a-f]{32}$/;
 const get = id => $(id).value;
 const escapeText = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const percent = value => Number.isFinite(value) ? `${(100*value).toFixed(1)}%` : '—';
@@ -76,7 +77,9 @@ async function api(path, options={}) {
   const response = await fetch(path, {...options, headers});
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
-    throw new Error(typeof data.detail==='string' ? data.detail : `Request failed (${response.status}).`);
+    const error = new Error(typeof data.detail==='string' ? data.detail : `Request failed (${response.status}).`);
+    error.status=response.status;
+    throw error;
   }
   return response.headers.get('Content-Type')?.includes('image/png') ? response.blob() : response.json();
 }
@@ -105,6 +108,42 @@ async function loadNodules(id) {
   const result = await api(`/api/scans/${id}/nodules`);
   caseInfo=result;
   setCase(result.nodules,id);
+}
+
+function rememberCase(id,job=null) {
+  const url=new URL(location.href);
+  for(const [key,value] of [['scan',id],['job',job]]) {
+    if(value) url.searchParams.set(key,value);
+    else url.searchParams.delete(key);
+  }
+  history.replaceState(null,'',url);
+}
+
+function showCompletedCase(id) {
+  rememberCase(id);
+  $('job-status').textContent=nodules.length?`Done · ${nodules.length} detected`:'Done · No nodules detected';
+  showTab('overview');
+}
+
+async function resumeCase() {
+  const params=new URLSearchParams(location.search);
+  const id=params.get('scan'), job=params.get('job');
+  if(!localId.test(id)||caseReady||$('analyze').disabled) return;
+  $('analyze').disabled=true;
+  try {
+    try {
+      await loadNodules(id);
+    } catch(error) {
+      if(error.status!==409||!localId.test(job)) throw error;
+      await pollJob(job);
+      await loadNodules(id);
+    }
+    showCompletedCase(id);
+  } catch(error) {
+    $('job-status').textContent=error.message;
+  } finally {
+    $('analyze').disabled=false;
+  }
 }
 
 function setCase(rows,id,ready=true) {
@@ -429,6 +468,7 @@ for(const id of ['name','age','smoking','years','cigs','quit','exam','risk','pri
 $('upload').addEventListener('submit',async event=>{
   event.preventDefault();
   const files=$('scan-files').files;
+  rememberCase(null);
   caseInfo=null;
   setCase([],null,false);
   $('analyze').disabled=true;
@@ -436,10 +476,10 @@ $('upload').addEventListener('submit',async event=>{
   try {
     const {scan_id}=await uploadScan(files);
     const {job_id}=await startInference(scan_id);
+    rememberCase(scan_id,job_id);
     await pollJob(job_id);
     await loadNodules(scan_id);
-    $('job-status').textContent=nodules.length?`Done · ${nodules.length} detected`:'Done · No nodules detected';
-    showTab('overview');
+    showCompletedCase(scan_id);
   } catch(error) {
     $('job-status').textContent=error.message;
   } finally {
@@ -452,6 +492,8 @@ else {
   renderNodule();
   $('summary-select').disabled=true;
   $('nodule').disabled=true;
+  $('api-token').addEventListener('change',resumeCase);
+  resumeCase();
   api('/api/health').then(status=>{
     if(status.status==='weights_unavailable'&&!caseReady&&!$('analyze').disabled)
       $('job-status').textContent='Register the three model weights to enable local inference.';
