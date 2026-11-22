@@ -55,6 +55,23 @@ def training_device(cfg: dict) -> torch.device:
     return device
 
 
+def initialize_model(model, config: dict, checkpoint: Path | None, *, resume: bool) -> None:
+    """Strictly load a declared weight-only source for a distinct training run."""
+    if resume:
+        if checkpoint is not None:
+            raise ValueError("a resume restores the run's own checkpoint")
+        return
+    expected = config.get("initial_checkpoint_sha256")
+    if checkpoint is None and expected is None:
+        return
+    from lungscope.data.detector_shards import sha256_file
+
+    if checkpoint is None or sha256_file(checkpoint) != expected:
+        raise ValueError("initialization checkpoint does not match the configured SHA-256")
+    source = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    model.load_state_dict(source["state_dict"], strict=True)
+
+
 def digest_object(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
 

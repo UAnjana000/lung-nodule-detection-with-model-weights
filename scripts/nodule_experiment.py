@@ -105,7 +105,7 @@ def main(argv=None):
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--initialize-from", nargs=2, metavar=("CHECKPOINT", "SHA256"),
-                        help="start a distinct classifier full run from strict-loaded weights")
+                        help="start a distinct full run from strict-loaded weights")
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--lambda-ce", type=float, help="explicit CE weight for a distinct segmenter trial")
     parser.add_argument("--positive-weight", type=float, help="positive BCE weight for a distinct segmenter trial")
@@ -166,13 +166,13 @@ def main(argv=None):
     training_options = {"resume": args.resume, "stop_after_epoch": args.stop_after_epoch}
     if args.initialize_from is not None:
         path, digest = args.initialize_from
-        if args.task != "classifier" or args.phase != "full" or not re.fullmatch(r"[0-9a-f]{64}", digest):
-            raise ValueError("initial weights require a full classifier experiment and a lowercase SHA-256")
+        if args.phase != "full" or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("initial weights require a full experiment and a lowercase SHA-256")
         cfg["initial_checkpoint_sha256"] = digest
         if not args.resume:
             checkpoint = Path(path)
             if sha256_file(checkpoint) != digest:
-                raise ValueError("classifier initialization checkpoint does not match its SHA-256")
+                raise ValueError("initialization checkpoint does not match its SHA-256")
             training_options["initial_checkpoint"] = checkpoint
     directory = get_settings().runs_dir / args.run_name
     directory.mkdir(parents=True, exist_ok=True)

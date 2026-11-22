@@ -21,6 +21,7 @@ from lungscope.eval.seg_metrics import crop_with_jitter, evaluate_segmenter, win
 from lungscope.models.segmenter import build_segmenter
 from lungscope.train.common import (
     EpochRun,
+    initialize_model,
     load_yaml,
     seed_training,
     training_device,
@@ -54,6 +55,7 @@ def _tiny_steps(steps: int) -> list[float]:
 def train(
     cfg: dict, *, resume: bool = False, tiny: bool = False, recipe: str | None = None,
     use_offline_aug: bool = False, stop_after_epoch: int | None = None,
+    initial_checkpoint: Path | None = None,
 ) -> dict:
     cfg = {**cfg, "recipe": recipe or cfg.get("recipe", "mix"),
            "use_offline_aug": use_offline_aug or bool(cfg.get("use_offline_aug", False))}
@@ -70,6 +72,7 @@ def train(
         if not 0.0 < probability < 1.0:
             raise ValueError("foreground prior must be in (0, 1)")
         torch.nn.init.constant_(model.conv_final[-1].conv.bias, math.log(probability / (1.0 - probability)))
+    initialize_model(model, cfg, initial_checkpoint, resume=resume)
     opt = torch.optim.AdamW(
         model.parameters(),
         lr=float(cfg.get("lr", 2e-4)),

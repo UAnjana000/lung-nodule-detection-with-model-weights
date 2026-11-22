@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from lungscope.models.classifier import build_classifier
 from lungscope.train.common import (
     EpochRun,
+    initialize_model,
     load_yaml,
     seed_training,
     training_device,
@@ -156,15 +157,7 @@ def train(
     seed = int(cfg.get("seed", 17))
     seed_training(seed)
     model = build_classifier(cfg.get("arch_args")).to(device)
-    if resume and initial_checkpoint is not None:
-        raise ValueError("a classifier resume restores the run's own checkpoint")
-    if not resume and (initial_checkpoint is not None or "initial_checkpoint_sha256" in cfg):
-        from lungscope.data.detector_shards import sha256_file
-
-        if initial_checkpoint is None or sha256_file(initial_checkpoint) != cfg.get("initial_checkpoint_sha256"):
-            raise ValueError("classifier initialization checkpoint does not match the configured SHA-256")
-        source = torch.load(initial_checkpoint, map_location="cpu", weights_only=True)
-        model.load_state_dict(source["state_dict"], strict=True)
+    initialize_model(model, cfg, initial_checkpoint, resume=resume)
     opt = torch.optim.AdamW(model.parameters(), lr=float(cfg.get("lr", 2e-4)), weight_decay=float(cfg.get("weight_decay", 1e-4)))
     amp = bool(cfg.get("amp", False)) and device.type == "cuda"
     scaler = torch.amp.GradScaler(device.type, enabled=amp)
