@@ -48,6 +48,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true")
     args = parser.parse_args(argv)
+    from lungscope.augment.offline import read_index
     from lungscope.train.nodule_data import nodule_records
 
     settings = get_settings()
@@ -66,7 +67,8 @@ def main(argv=None):
         restore_group("augmented", manifest["augmented"], settings.data_dir / "augmented" / "mix", work)
     train = nodule_records("train", offline=args.offline)
     validation = nodule_records("val")
-    if len(train) != 1976 + 7904 * args.offline or len(validation) != 412:
+    originals = sum(not record["offline"] for record in train)
+    if originals != 1976 or len(validation) != 412 or (args.offline and len(read_index("mix")) != 7904):
         raise ValueError("restored nodule archive counts differ from the frozen input recipe")
     if {row["patient"] for row in train} & {row["patient"] for row in validation}:
         raise ValueError("patients occur in both training and validation")

@@ -39,6 +39,7 @@ def nodule_records(split: str, *, offline: bool = False) -> list[dict]:
         index = read_index("mix")
         if index.empty or not index["sample_uid"].is_unique:
             raise ValueError("offline augmentation index is empty or contains duplicate samples")
+        empty_masks = 0
         for row in index.sort_values("sample_uid").itertuples():
             source = originals.get(str(row.nodule_uid))
             uid = str(row.sample_uid)
@@ -47,8 +48,18 @@ def nodule_records(split: str, *, offline: bool = False) -> list[dict]:
                 or not (root / uid).is_dir()
             ):
                 raise ValueError(f"invalid offline training record {uid}")
+            diameter = float(row.augmented_diameter_mm)
+            if not np.isfinite(diameter) or diameter < 0:
+                raise ValueError(f"invalid offline training diameter for {uid}")
+            # Step 08 records a zero equivalent diameter exactly when no mask voxels survive.
+            if diameter == 0:
+                empty_masks += 1
+                continue
             records.append({**source, "uid": uid, "offline": True})
-        print(f"OFFLINE_COVERAGE train retained={len(index)}", flush=True)
+        if empty_masks == len(index):
+            raise ValueError("no offline masks survived augmentation")
+        print(f"OFFLINE_COVERAGE train retained={len(index) - empty_masks} empty_mask={empty_masks} "
+              f"indexed={len(index)}", flush=True)
     return records
 
 
