@@ -54,7 +54,20 @@ progress{width:100%;accent-color:#34619b}#report-notes{white-space:pre-wrap}
 <div class="panel"><h2 id="detail-title">Nodule 001 — Findings</h2><div class="kv" id="nodule-values"></div><h3 style="margin-top:20px">Nodule size comparison</h3><div class="chart" id="chart"></div><div class="actions"><button class="btn secondary" onclick="showTab('summary')">View Fleischner parameters →</button></div></div></div></section>
 <section id="summary" class="page"><div class="panel"><h2>Fleischner Summary — Image-derived Parameters</h2><p class="sub">Computed parameters for selected nodule; final classification requires clinical context and radiologist verification.</p><div class="field" style="max-width:420px"><label for="summary-select">Select finding</label><select id="summary-select"></select></div><div class="kv" id="fleischner-values"></div><div class="notice warning"><strong>Guideline status: Provisional.</strong> Final 2017 Fleischner rule matching is blocked until clinical eligibility, risk category, and relevant findings have been reviewed. Typical perifissural status and solid component require review.</div><div class="actions"><button class="btn" onclick="showTab('patient')">Continue to patient record →</button></div></div></section>
 <section id="patient" class="page"><div class="panel"><h2>Patient Details and Smoking History</h2><div class="two"><div class="field"><label for="name">Patient name</label><input id="name" placeholder="Enter patient name"></div><div class="field"><label for="age">Age (years)</label><input id="age" type="number" min="0" max="120" placeholder="e.g. 54"></div><div class="field"><label for="smoking">Smoking status</label><select id="smoking"><option value="">Select status</option><option>Never</option><option>Former</option><option>Current</option></select></div><div class="field"><label for="years">Years smoked</label><input id="years" type="number" min="0" max="100" placeholder="e.g. 20"></div><div class="field"><label for="cigs">Cigarettes per day (average)</label><input id="cigs" type="number" min="0" max="100" placeholder="e.g. 10"></div><div class="field"><label for="quit">Years since quitting (former smokers)</label><input id="quit" type="number" min="0" placeholder="e.g. 5"></div><div class="field"><label>Pack-years (calculated)</label><input id="packyears" readonly value="—"></div><div class="field"><label for="exam">CT examination type</label><select id="exam"><option value="">Select</option><option value="incidental">Incidental finding</option><option value="screening">Lung cancer screening</option></select></div><div class="field"><label for="risk">Radiologist-assessed clinical risk</label><select id="risk"><option value="">Not yet assessed</option><option value="low">Low</option><option value="high">High</option><option value="unknown">Undetermined</option></select></div><div class="field"><label for="prior">Prior CT comparison</label><select id="prior"><option value="none">Not available</option><option value="stable">Available — stable</option><option value="changed">Available — interval change</option></select></div></div><div class="notice">Age, smoking exposure and nodule features inform clinical risk, but there is no valid Fleischner-specific formula using smoking years alone. Screening CTs are outside the incidental-nodule guideline pathway.</div><div class="actions"><button class="btn" onclick="showTab('verify')">Continue to verification →</button></div></div></section>
-<section id="verify" class="page"><div class="panel"><h2>Radiologist Verification</h2><p class="sub">Review each nodule and record any measurement adjustments in the notes.</p><div class="tablewrap"><table><thead><tr><th>Nodule</th><th>Type</th><th>Diameter</th><th>Review status</th></tr></thead><tbody id="verify-rows"></tbody></table></div><div class="two" style="margin-top:18px"><div class="field"><label for="doctor">Radiologist name</label><input id="doctor" placeholder="Reviewer name"></div><div class="field"><label for="id">Professional registration / ID</label><input id="id" placeholder="Optional"></div></div><label class="check"><input type="checkbox" id="eligibility"> I confirm the patient is eligible for the 2017 Fleischner incidental-nodule pathway (including checking relevant exclusions).</label><label class="check"><input type="checkbox" id="checked"> I reviewed all nodules, measurements and the applicable guideline conditions.</label><div class="field"><label for="notes">Radiologist notes / adjustments</label><textarea id="notes" placeholder="Mention measurements or classifications requiring correction..."></textarea></div><div class="notice warning">This review is for research use. The report carries a NOT FOR CLINICAL USE label.</div><div class="actions"><button class="btn" onclick="approve()">Submit review</button><span class="small" id="approval-status">Awaiting review</span></div></div></section>
+<section id="verify" class="page"><div class="panel">
+  <h2>Radiologist Verification</h2>
+  <p class="sub">Confirm each nodule and record any adjustments in the notes. Set the incidental exam type and clinical risk in Patient Details before submitting.</p>
+  <form id="review-form" novalidate>
+    <div class="tablewrap"><table><thead><tr><th>Nodule</th><th>Type</th><th>Diameter</th><th>Review status</th></tr></thead><tbody id="verify-rows"></tbody></table></div>
+    <div class="two" style="margin-top:18px"><div class="field"><label for="doctor">Radiologist name</label><input id="doctor" placeholder="Reviewer name"></div><div class="field"><label for="id">Professional registration / ID</label><input id="id" placeholder="Optional"></div></div>
+    <label class="check"><input type="checkbox" id="eligibility"> I confirm the patient is eligible for the 2017 Fleischner incidental-nodule pathway (including checking relevant exclusions).</label>
+    <label class="check"><input type="checkbox" id="checked"> I reviewed all nodules, measurements and the applicable guideline conditions.</label>
+    <div class="field"><label for="notes">Radiologist notes / adjustments</label><textarea id="notes" placeholder="Mention measurements or classifications requiring correction..."></textarea></div>
+    <div class="notice warning">This review is for research use. The report carries a NOT FOR CLINICAL USE label.</div>
+    <div class="actions"><button class="btn" type="submit">Submit review</button><button class="btn secondary" type="button" id="review-patient-link" hidden>Open Patient Details</button><span class="small" id="approval-status" role="status">Awaiting review</span></div>
+    <div class="notice warning" id="approval-issues" hidden><ul id="approval-issue-list"></ul></div>
+  </form>
+</div></section>
 <section id="report" class="page"><div class="panel report"><div class="report-title"><h1>Lung Nodule Analysis Report</h1><p class="muted">RESEARCH ONLY · NOT FOR CLINICAL USE</p></div><h2>Patient information</h2><div id="report-patient">Enter patient details in the Patient Details tab.</div><h2>Detected nodules</h2><div class="tablewrap"><table><thead><tr><th>ID</th><th>Location</th><th>Type</th><th>Diameter</th><th>Volume</th><th>Solid component</th></tr></thead><tbody id="report-rows"></tbody></table></div><h2>Fleischner 2017 summary</h2><div id="report-rule" class="notice warning">Awaiting verified clinical risk and guideline eligibility. No clinical recommendation generated.</div><h2>Per-nodule CT / Grad-CAM evidence</h2><p id="report-models" class="small"></p><div id="report-images"></div><h2>Radiologist review</h2><p id="report-approval">Not yet submitted.</p><p id="report-notes"></p><div class="actions nonprint"><button id="print-report" class="btn" onclick="window.print()" disabled>Print / Save as PDF</button><button class="btn secondary" onclick="showTab('verify')">Back to verification</button></div><p class="small print-only">NOT FOR CLINICAL USE</p></div></section>
 <footer>LungScope research workspace · NOT FOR CLINICAL USE</footer>
 </main>
@@ -70,7 +83,7 @@ const get = id => $(id).value;
 const escapeText = value => String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const percent = value => Number.isFinite(value) ? `${(100*value).toFixed(1)}%` : '—';
 const unit = (value, symbol) => Number.isFinite(value) ? `${value.toFixed(1)} ${symbol}` : '—';
-let nodules=[], selected=0, scanId=null, caseReady=false, caseInfo=null, approved=false;
+let nodules=[], selected=0, scanId=null, caseReady=false, caseInfo=null, approved=false, reviewAttempted=false;
 let boardMeta=null, boardAbort, boardSequence=0, paneUrls=[], reportUrls=[], reportSequence=0;
 
 async function api(path, options={}) {
@@ -158,13 +171,14 @@ function setCase(rows,id,ready=true) {
   $('eligibility').checked=false;
   $('checked').checked=false;
   pack();
-  invalidateReview();
   for (const select of ['nodule','summary-select']) {
     $(select).replaceChildren(...rows.map((n,index)=>new Option(`Nodule ${idOf(n)} — Slice ${n.source_slice_index+1}`,index)));
     $(select).disabled=!rows.length;
   }
   renderStats();
   renderVerify();
+  reviewAttempted=false;
+  invalidateReview();
   renderNodule();
   if ($('report').classList.contains('active')) renderReport();
 }
@@ -334,6 +348,8 @@ function renderVerify() {
     }
     const cell=row.insertCell(),label=document.createElement('label'),box=document.createElement('input');
     box.type='checkbox'; box.className='nodule-confirm'; box.addEventListener('change',invalidateReview);
+    box.dataset.nodule=idOf(n);
+    box.setAttribute('aria-label', `Confirm nodule ${idOf(n)}`);
     label.append(box,' Confirmed'); cell.append(label);
     return row;
   }));
@@ -342,18 +358,44 @@ function renderVerify() {
 function invalidateReview() {
   approved=false;
   document.body.classList.remove('report-ready');
-  $('approval-status').textContent='Awaiting review';
   $('print-report').disabled=true;
+  renderReviewFeedback(reviewIssues());
 }
 
-function approve() {
-  const all=[...document.querySelectorAll('.nodule-confirm')].every(box=>box.checked);
-  approved=Boolean(caseReady && all && $('eligibility').checked && $('checked').checked &&
-    get('doctor').trim() && get('risk') && get('exam')==='incidental' &&
-    ['age','years','cigs','quit'].every(id=>$(id).checkValidity()));
+function reviewIssues() {
+  const issues=[];
+  if(!caseReady) issues.push({message:'Complete the scan analysis first.'});
+  const unconfirmed=[...document.querySelectorAll('.nodule-confirm:not(:checked)')].map(box=>box.dataset.nodule);
+  if(unconfirmed.length) issues.push({message:`Confirm nodules ${unconfirmed.join(', ')}.`});
+  if(!get('doctor').trim()) issues.push({message:'Enter the radiologist name.'});
+  if(!$('eligibility').checked) issues.push({message:'Confirm eligibility for the incidental-nodule pathway.'});
+  if(!$('checked').checked) issues.push({message:'Confirm that you reviewed the findings and guideline conditions.'});
+  if(get('exam')!=='incidental') issues.push({field:'exam',message:'In Patient Details, set CT examination type to Incidental finding when applicable.'});
+  if(!get('risk')) issues.push({field:'risk',message:'In Patient Details, select a clinical risk assessment.'});
+  for(const field of ['age','years','cigs','quit']) {
+    if(!$(field).validity.valid) issues.push({field,message:`In Patient Details, correct ${$(field).labels[0].textContent.toLowerCase()}.`});
+  }
+  return issues;
+}
+
+function renderReviewFeedback(issues) {
+  $('review-patient-link').hidden=!issues.some(issue=>issue.field);
+  $('approval-issues').hidden=!(reviewAttempted && issues.length);
+  $('approval-issue-list').replaceChildren(...(reviewAttempted ? issues.map(({message})=>{
+    const item=document.createElement('li');
+    item.textContent=message;
+    return item;
+  }) : []));
   $('approval-status').textContent=approved?'Research review completed — ready for report':
-    'Complete the case, nodule checks, reviewer name, risk and incidental-pathway confirmations.';
-  $('print-report').disabled=!approved;
+    !reviewAttempted?'Awaiting review':issues.length?'Complete the items below to submit.':'Ready to submit.';
+}
+
+function approve(event) {
+  event.preventDefault();
+  reviewAttempted=true;
+  const issues=reviewIssues();
+  approved=issues.length===0;
+  renderReviewFeedback(issues);
   if(approved) showTab('report');
 }
 
@@ -456,6 +498,13 @@ function loadDemo() {
 }
 
 document.querySelectorAll('.tab').forEach(tab=>tab.addEventListener('click',()=>showTab(tab.dataset.tab)));
+$('review-form').addEventListener('submit',approve);
+$('review-patient-link').addEventListener('click',()=>{
+  const first=reviewIssues().find(issue=>issue.field);
+  if(!first) return;
+  showTab('patient');
+  $(first.field).focus();
+});
 for(const id of ['nodule','summary-select']) $(id).addEventListener('change',()=>{selected=Number(get(id));renderNodule();});
 for(const id of ['target','plane','slice','opacity']) $(id).addEventListener('input',()=>{
   if(id==='target') setTarget(get(id));
@@ -494,6 +543,7 @@ if(mode==='demo') loadDemo();
 else {
   renderStats();
   renderNodule();
+  invalidateReview();
   $('summary-select').disabled=true;
   $('nodule').disabled=true;
   $('api-token').addEventListener('change',resumeCase);
