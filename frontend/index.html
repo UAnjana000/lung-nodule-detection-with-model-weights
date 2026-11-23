@@ -424,17 +424,20 @@ async function renderReport() {
   if(!approved) return;
   try {
     const items=await Promise.all(nodules.map(async n=>{
-      const plane='axial', index=32, target=n.solidity.replace('-','_'), opacity=0.55;
+      const plane='axial', target=n.solidity.replace('-','_'), opacity=0.55;
+      const board=mode==='demo'?{shape_zyx:[64,64,64]}:await api(boardPath(n,'board'));
+      const depth=board.shape_zyx[0];
+      const index=board.axial_review_index ?? Math.floor(depth/2);
       const sources=mode==='demo'?layers.map(layer=>demoSlice(n,plane,index,layer,target,opacity)):
         await Promise.all(layers.map(layer=>api(boardPath(n,`slice?${new URLSearchParams({plane,index,layer,target,opacity})}`))));
-      return {n,sources};
+      return {n,sources,index,depth};
     }));
     if(version!==reportSequence || !approved) return;
-    for(const {n,sources} of items) {
+    for(const {n,sources,index,depth} of items) {
       const evidence=document.createElement('div');
       const row=document.createElement('div'), caption=document.createElement('p');
       evidence.className='report-nodule';
-      row.className='print-panes'; caption.textContent=`Nodule ${idOf(n)} · source slice ${n.source_slice_index+1}`;
+      row.className='print-panes'; caption.textContent=`Nodule ${idOf(n)} · axial ROI slice ${index+1} / ${depth}`;
       for(const [index,source] of sources.entries()) {
         const figure=document.createElement('figure'), img=document.createElement('img'), label=document.createElement('figcaption');
         const url=mode==='demo'?source:URL.createObjectURL(source);

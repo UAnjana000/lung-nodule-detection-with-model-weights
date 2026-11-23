@@ -82,7 +82,7 @@ def infer(client, files, headers):
     return url, client.get(url, headers=headers).json()
 
 
-def test_both_formats_linked_board_and_empty_state(app_case):
+def test_both_formats_linked_board_and_empty_state(app_case, tmp_path):
     client, pipeline, fixture = app_case
     auth = {"Authorization": "Bearer fixture-access"}
     pair = [
@@ -105,10 +105,23 @@ def test_both_formats_linked_board_and_empty_state(app_case):
     board = client.get(path + "/1/board", headers=auth).json()
     assert board["shape_zyx"] == [64] * 3
     assert set(board["targets"]) == {"ggo", "part_solid", "solid", "calcification"}
+    scan_id = path.split("/")[-2]
+    mask_file, = (tmp_path / "storage" / "scans" / scan_id).glob("analysis-*/nodule-001/mask.npz")
+    with np.load(mask_file, allow_pickle=False) as archive:
+        stored_mask = dict(archive)
+    axial_areas = np.count_nonzero(stored_mask["array"], axis=(1, 2))
+    assert axial_areas[board["axial_review_index"]] == axial_areas.max() > 0
+    # Cover an off-centre mask, where the former fixed slice could hide the finding.
+    entries = stored_mask["array"]
+    entries.fill(False)
+    entries[20, 22:26, 28:32] = True
+    np.savez_compressed(mask_file, **stored_mask)
+    board = client.get(path + "/1/board", headers=auth).json()
+    assert board["axial_review_index"] == 20
     pixels = {}
     for layer, target in [("ct", "solid"), ("mask", "solid"), ("cam", "solid"), ("cam", "ggo")]:
         section = client.get(path + "/1/slice", headers=auth, params={
-            "plane": "axial", "index": 32, "layer": layer, "target": target,
+            "plane": "axial", "index": board["axial_review_index"], "layer": layer, "target": target,
         })
         assert section.status_code == 200
         png = Image.open(io.BytesIO(section.content))

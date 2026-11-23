@@ -270,8 +270,14 @@ def create_app(*, pipeline_loader=None) -> FastAPI:
         with np.load(directory / "ct.npz", allow_pickle=False) as data:
             shape = data["array"].shape
             spacing = data["spacing_xyz"].tolist()
+        with np.load(directory / "mask.npz", allow_pickle=False) as data:
+            axial_areas = np.count_nonzero(data["array"], axis=(1, 2))
+        center = shape[0] // 2
+        max_area_slices = np.flatnonzero(axial_areas == axial_areas.max())
+        axial_review_index = int(max_area_slices[np.argmin(np.abs(max_area_slices - center))])
         return {
             "shape_zyx": shape, "spacing_xyz": spacing, "targets": TARGETS,
+            "axial_review_index": axial_review_index,
             "probabilities": {**record.solidity_probs, "calcification": record.calcification_prob},
             "cam_inside_mask_ratio": record.cam_inside_mask_ratio,
         }
