@@ -23,12 +23,21 @@ def test_changed_annotations_keep_the_held_out_split_sealed(tmp_path, monkeypatc
         assert split == "val", "held-out split was accessed"
         return pd.read_csv(splits / "val.csv")
 
-    pipeline = SimpleNamespace(
-        entries={"detector": {"sha256": "fixture", "preprocessing": {}}},
-        analyze_scan=lambda _path, _out: Result(
+    processed = []
+
+    def analyze_scan(path, out):
+        processed.append(path)
+        result = Result(
             source_format="dicom", source_shape_zyx=(8, 8, 8), source_spacing_xyz=(1.0, 1.0, 1.0),
             model_versions={"detector": "fixture"}, weights_sha256={"detector": "fixture"}, nodules=[],
-        ),
+        )
+        out.mkdir(parents=True)
+        (out / "result.json").write_text(result.model_dump_json(), encoding="utf-8")
+        return result
+
+    pipeline = SimpleNamespace(
+        entries={"detector": {"sha256": "fixture", "preprocessing": {}}},
+        analyze_scan=analyze_scan,
     )
     monkeypatch.setattr(end_to_end.Pipeline, "load", lambda: pipeline)
     monkeypatch.setattr(end_to_end, "get_settings", lambda: SimpleNamespace(
@@ -38,7 +47,16 @@ def test_changed_annotations_keep_the_held_out_split_sealed(tmp_path, monkeypatc
     monkeypatch.setattr(end_to_end, "load_split", load_split)
     monkeypatch.setattr(end_to_end, "load_nodules", pd.read_parquet)
 
-    validation = end_to_end.evaluate_pipeline("val", output=tmp_path / "validation")
+    output = tmp_path / "legacy"
+    (output / "cases" / "0001").mkdir(parents=True)
+    with pytest.raises(ValueError, match="cases without an evaluation identity"):
+        end_to_end.evaluate_pipeline("val", output=output)
+    assert not (output / "evaluation_identity.json").exists()
+
+    output = tmp_path / "validation"
+    validation = end_to_end.evaluate_pipeline("val", output=output)
+    assert end_to_end.evaluate_pipeline("val", output=output) == validation
+    assert processed == ["validation-scan"]
     validation["acceptance"] = dict.fromkeys(("phantom_geometry", "dicom_mhd_agreement", "validation_review"), True)
     acceptance = tmp_path / "acceptance.json"
     acceptance.write_text(json.dumps(validation), encoding="utf-8")

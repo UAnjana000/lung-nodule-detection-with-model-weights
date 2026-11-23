@@ -160,6 +160,9 @@ def evaluate_pipeline(
         "nodule_table_sha256": sha256_file(nodule_table),
     }
     output = Path(output).resolve()
+    identity_path = output / "evaluation_identity.json"
+    if not identity_path.exists() and (output / "cases").exists():
+        raise ValueError("refusing to reuse end-to-end cases without an evaluation identity")
     if split == "test":
         validation = json.loads(Path(validation_receipt).read_text(encoding="utf-8"))
         prerequisite = validation.get("acceptance", {})
@@ -188,10 +191,13 @@ def evaluate_pipeline(
         "split_sha256": sha256_file(settings.splits_dir / f"{split}.csv"),
         "input_manifest_sha256": identity["input_manifest_sha256"], "run_id": output.name,
     }
-    receipt = output / "evaluation_identity.json"
-    if receipt.exists() and json.loads(receipt.read_text(encoding="utf-8")) != evaluation:
-        raise ValueError("refusing to resume a different end-to-end evaluation")
-    receipt.write_text(json.dumps(evaluation, indent=2) + "\n", encoding="utf-8")
+    if identity_path.exists():
+        if json.loads(identity_path.read_text(encoding="utf-8")) != evaluation:
+            raise ValueError("refusing to resume a different end-to-end evaluation")
+    else:
+        with identity_path.open("x", encoding="utf-8") as handle:
+            json.dump(evaluation, handle, indent=2)
+            handle.write("\n")
     cases = {}
     for index, row in enumerate(selected.itertuples(index=False), 1):
         uid = str(row.series_uid)
