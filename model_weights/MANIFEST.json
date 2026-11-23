@@ -99,5 +99,96 @@
         "code_sha256": "049c79de03e0a3f009381a5e7891f33427d89d958fdf6a70113939690c809f3e"
       }
     }
+  },
+  "classifier": {
+    "active": "teacher59-epoch03-val412-20261122",
+    "versions": {
+      "teacher59-epoch03-val412-20261122": {
+        "file": "classifier/teacher59-epoch03-val412-20261122.pt",
+        "sha256": "cf2a18d073423801cecab650d15a52a07a500d68ee92d0afcfd64ac690857cb5",
+        "bytes": 132813820,
+        "created": "2026-11-22",
+        "git_commit": "e6bd92ea051dd8f7185224e55a669a5a545e2a80",
+        "architecture": {
+          "builder": "lungscope.models.classifier.build_classifier",
+          "arch_args": {
+            "spatial_dims": 3,
+            "n_input_channels": 2,
+            "num_classes": 4,
+            "conv1_t_stride": [
+              1,
+              1,
+              1
+            ],
+            "evaluation_normalization": "per_crop",
+            "pooled_feature_size": 2
+          }
+        },
+        "preprocessing": {
+          "input_size": 64,
+          "spacing_xyz": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "windows": [
+            [
+              -1000.0,
+              400.0
+            ],
+            [
+              -200.0,
+              1500.0
+            ]
+          ]
+        },
+        "trained_on": "Frozen training split with patient-disjoint out-of-fold solidity teacher. Unaugmented center-2\u00b3 ResNet-18. Selected at epoch 3 of the four-interval continuation after 1,152 effective FP32 updates.",
+        "metrics": {
+          "macro_f1": 0.5557358293528235,
+          "per_class_precision": [
+            0.46296296296296297,
+            0.28,
+            0.8961937716262975
+          ],
+          "per_class_recall": [
+            0.6410256410256411,
+            0.21875,
+            0.8720538720538721
+          ],
+          "confusion_matrix": [
+            [
+              25,
+              2,
+              12
+            ],
+            [
+              7,
+              7,
+              18
+            ],
+            [
+              22,
+              16,
+              259
+            ]
+          ],
+          "calc_auroc": 0.9671648550724637,
+          "calc_sensitivity": 0.9444444444444444,
+          "calc_specificity": 0.9510869565217391,
+          "calc_accuracy": 0.9504950495049505,
+          "calibration_error": 0.06809070495206236,
+          "n_solidity": 368,
+          "n_calcification": 404,
+          "calc_threshold": 0.34765443205833435
+        },
+        "thresholds": {
+          "calcification": 0.34765443205833435
+        },
+        "drive_path": "gdrive:lungscope/runs/classifier/classifier-soft-solidity-teacher-59-v1/weights/best-cf2a18d073423801cecab650d15a52a07a500d68ee92d0afcfd64ac690857cb5.pt",
+        "source_sha256": "a4babd903d69ac67e096ab847d1c42029696af71d2ecd3189acc64c6db60007b",
+        "evaluation_id": "b827017a6df76755691a83f493f890bb0cb935e196abfb4cdbec9df2da670a40",
+        "code_sha256": "8166aa63d3942dbe326ca49c0760d76f890edc5f00bface9fc82f36d194677ae"
+      }
+    }
   }
 }

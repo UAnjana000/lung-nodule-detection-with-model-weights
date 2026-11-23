@@ -36,9 +36,10 @@ devices, and available RAM affects the maximum practical scan size.
 Open `http://localhost:8000/`. Use either a ZIP containing one DICOM CT series or select an
 `.mhd` header and its referenced `.raw` or `.zraw` together. Select **Analyze scan** and wait
 for the results. A finding shows its physical measurements and three aligned panes. Use the
-classifier target, plane, slice and opacity controls to explore it. Complete the review fields
-and confirmations before printing the research report. Press **Ctrl+C** in the server terminal
-to stop it.
+classifier target, plane, slice and opacity controls to explore it. In **Radiologist Review**,
+confirm each nodule and enter the reviewer name. If submission flags exam type or clinical risk,
+**Open Patient Details** goes to the first missing field. Complete the applicable confirmations,
+submit, then choose **Print / Save as PDF**. Press **Ctrl+C** in the server terminal to stop it.
 
 The live server uses the three registered versions from `model_weights/MANIFEST.json`. The
 `/api/health` response shows the versions and weight digests. Check the release status in
@@ -47,8 +48,9 @@ The live server uses the three registered versions from `model_weights/MANIFEST.
 self-contained page with `python -m http.server 8016 --bind 127.0.0.1 --directory frontend`
 and open `http://127.0.0.1:8016/?demo=1`. Once loaded, the demo works with that server stopped.
 
-The validated detector is registered as `epoch03-val151-20261122`. The segmenter and
-classifier release gates are still open. The approved preview is at `http://localhost:8000/?demo=1`.
+The validated detector is registered as `epoch03-val151-20261122` and the validated classifier as
+`teacher59-epoch03-val412-20261122`. The segmenter release gate is open. The approved synthetic
+preview is at `http://localhost:8000/?demo=1`.
 The experimental validation case on port 8001 uses candidate weights identified in
 `docs/EVALUATION.md`.
 
