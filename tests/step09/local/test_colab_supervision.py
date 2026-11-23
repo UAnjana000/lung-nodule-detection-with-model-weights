@@ -1,5 +1,6 @@
 import importlib.util
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -7,7 +8,7 @@ import pytest
 
 @pytest.mark.parametrize(
     ("mode", "expected"),
-    [("timeout", 124), ("missing_balance", 76), ("spend", 76), ("missing_start", 1)],
+    [("timeout", 124), ("remote_release", 124), ("missing_balance", 76), ("spend", 76), ("missing_start", 1)],
 )
 def test_guard_cleans_up_after_lost_polls(tmp_path, monkeypatch, capsys, mode, expected):
     path = Path(__file__).resolve().parents[3] / "scripts" / "colab_guard.py"
@@ -50,15 +51,18 @@ def test_guard_cleans_up_after_lost_polls(tmp_path, monkeypatch, capsys, mode, e
             if "__POLL_JSON__" in source:
                 elapsed[0] += timeout
                 return -1, "", "mock poll timeout"
+            if "TBE_RUNTIME_ADDR" in source:
+                events.append("remote-release-armed")
             assert "__COLAB_GUARD_EXIT__" in source or "os.killpg" in source
             return 0, "__COLAB_GUARD_EXIT__=0\n", ""
         return 0, "", ""
 
     monkeypatch.setattr(guard, "_run_capture", cli)
-    runtime = "12" if mode == "timeout" else "180"
+    runtime = "12" if mode in {"timeout", "remote_release"} else "180"
     rc = guard.main([
         "exec", "example-training", "--session", "owned",
         "--max-runtime-seconds", runtime, "--max-units", "0.5",
+        *(["--remote-release"] if mode == "remote_release" else []),
     ])
     assert rc == expected
     assert not active and not state.exists()
@@ -68,3 +72,35 @@ def test_guard_cleans_up_after_lost_polls(tmp_path, monkeypatch, capsys, mode, e
         assert events.count("stop") == 1
         assert events[-2:] == ["sessions", "usage"]
         assert "m-unrelated" in capsys.readouterr().err
+    if mode == "remote_release":
+        assert events.count("remote-release-armed") == 1
+        arm = events.index("remote-release-armed")
+        assert events[arm + 1:arm + 3] == ["usage", "exec"]
+
+
+@pytest.mark.parametrize(("finished", "release_time"), [(True, 3.0), (False, 7.0)])
+def test_runtime_release_runs_without_the_client(tmp_path, monkeypatch, finished, release_time):
+    from scripts.colab_guard import remote_release_source
+    import subprocess
+
+    completion = tmp_path / "finished"
+    if finished:
+        completion.write_text("0", encoding="utf-8")
+    elapsed = [0.0]
+    releases = []
+    colab = SimpleNamespace(runtime=SimpleNamespace(unassign=lambda: releases.append(elapsed[0])))
+    monkeypatch.setitem(sys.modules, "google.colab", colab)
+    monkeypatch.setitem(sys.modules, "google", SimpleNamespace(colab=colab))
+    monkeypatch.setitem(sys.modules, "time", SimpleNamespace(
+        monotonic=lambda: elapsed[0], sleep=lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds),
+    ))
+    monkeypatch.setenv("TBE_RUNTIME_ADDR", "managed-runtime-fixture")
+    detached = []
+    monkeypatch.setattr(subprocess, "Popen", lambda argv, **kw: detached.append((argv[-1], kw)))
+
+    exec(remote_release_source(str(completion), timeout_seconds=7.0, grace_seconds=3.0), {})
+    worker, popen_options = detached.pop()
+    assert popen_options["start_new_session"]
+    assert not releases
+    exec(worker, {})
+    assert releases == [release_time]

@@ -596,6 +596,48 @@ def _copy_log_remote(remote: str, text: str, local: Path | None = None) -> None:
             Path(temporary).unlink(missing_ok=True)
 
 
+def remote_release_source(completion_file: str, timeout_seconds: float, grace_seconds: float = 90.0) -> str:
+    """Arm a VM-local release process using the managed runtime's own release API."""
+    worker = f"""
+import time
+from pathlib import Path
+from google.colab import runtime
+
+deadline = time.monotonic() + {timeout_seconds!r}
+completion = Path({completion_file!r})
+while (left := deadline - time.monotonic()) > 0:
+    if completion.is_file():
+        time.sleep(min(left, {grace_seconds!r}))
+        break
+    time.sleep(min(left, 2))
+runtime.unassign()
+"""
+    return f"""
+import os, subprocess, sys
+from google.colab import runtime
+
+if not os.environ.get("TBE_RUNTIME_ADDR") or not callable(runtime.unassign):
+    raise RuntimeError("Colab runtime-side release is unavailable")
+with open({(completion_file + '.release.log')!r}, "ab") as log:
+    subprocess.Popen([sys.executable, "-c", {worker!r}], stdin=subprocess.DEVNULL,
+                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+print("__COLAB_GUARD_EXIT__=0", flush=True)
+"""
+
+
+def arm_remote_release(state_file: Path, session_name: str, job_id: str, timeout_seconds: float) -> None:
+    source = remote_release_source(f"/tmp/_ls_job_{job_id}.rc", timeout_seconds)
+    fd, name = tempfile.mkstemp(prefix="colab_release_", suffix=".py")
+    os.close(fd)
+    path = Path(name)
+    try:
+        path.write_text(source, encoding="utf-8")
+        if _exec_python_file(state_file, session_name, path, timeout_sec=60) != 0:
+            raise ColabGuardError("could not arm runtime-side release")
+    finally:
+        path.unlink(missing_ok=True)
+
+
 def run_remote_shell(
     state_file: Path,
     session_name: str,
@@ -606,6 +648,7 @@ def run_remote_shell(
     max_units: float = 0.0,
     start_balance: float | None = None,
     log_sink: list | None = None,
+    job_id: str | None = None,
 ) -> int:
     """Launch `shell_command` detached in the VM and poll logs in short ticks.
 
@@ -619,7 +662,7 @@ def run_remote_shell(
     every `poll_sec` seconds keeps the proxy token fresh across multi-hour runs
     and survives transient network blips without killing the in-VM job.
     """
-    job_id = uuid.uuid4().hex[:8]
+    job_id = job_id or uuid.uuid4().hex[:8]
     log_file = f"/tmp/_ls_job_{job_id}.log"
     rc_file = f"/tmp/_ls_job_{job_id}.rc"
     pid_file = f"/tmp/_ls_job_{job_id}.pid"
@@ -882,6 +925,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_exec.add_argument("--log-local", default=None, help="write the polled training log here before the VM stops")
     p_exec.add_argument("--log-remote", default=None, help="copy that log to this rclone destination")
+    p_exec.add_argument("--remote-release", action="store_true",
+                        help="arm a runtime-side release deadline before syncing code")
 
     p_gate = sub.add_parser("gate", help="allocate -> sync -> run colab_gate.sh NN -> always stop")
     p_gate.add_argument("step", help="step number, e.g. 06")
@@ -917,9 +962,15 @@ def main(argv: list[str] | None = None) -> int:
                 max_units=args.max_units,
                 retry_transient=args.retry_transient,
             )
+            if args.remote_release and (not args.max_runtime_seconds or args.retry_transient or args.grace_seconds):
+                raise RecoveryPolicyError("runtime-side release needs a deadline and a single attempt without grace")
             name = args.session or _default_name("ls-exec")
 
             def body(sf: Path, sname: str, start_balance: float | None) -> int:
+                job_id = None
+                if args.remote_release:
+                    job_id = uuid.uuid4().hex[:8]
+                    arm_remote_release(sf, sname, job_id, args.max_runtime_seconds)
                 sync_and_prepare(
                     sf,
                     sname,
@@ -937,6 +988,7 @@ def main(argv: list[str] | None = None) -> int:
                         max_units=args.max_units,
                         start_balance=start_balance,
                         log_sink=sink,
+                        job_id=job_id,
                     )
                     text = "".join(sink)
                     local_log = Path(args.log_local) if args.log_local else None
