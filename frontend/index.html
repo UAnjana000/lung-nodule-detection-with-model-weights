@@ -6,7 +6,7 @@
 <style>
 :root{font-family:Inter,system-ui,-apple-system,Segoe UI,sans-serif;color:#182438;background:#f4f7fb;font-size:14px}*{box-sizing:border-box}body{margin:0}button,input,select{font:inherit}button{cursor:pointer}header{background:#fff;border-bottom:1px solid #e4e9f1;padding:17px 4%;display:flex;align-items:center;justify-content:space-between;gap:12px}.logo{font-weight:800;font-size:19px;color:#183c66}.muted{color:#718096}.tag{font-size:12px;color:#34619b;background:#eaf2ff;padding:6px 10px;border-radius:18px}.wrap{max-width:1240px;margin:25px auto;padding:0 20px}h1{font-size:25px;margin:0 0 5px}h2{font-size:17px;margin:0 0 16px}h3{font-size:14px;margin:0 0 12px}.sub{margin:0 0 18px;color:#65758c}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:18px 0}.stat,.panel{background:white;border:1px solid #e3e9f0;border-radius:12px;box-shadow:0 2px 12px #1c39500a}.stat{padding:17px}.stat strong{display:block;font-size:28px;color:#183c66;margin:4px 0}.stat span{color:#708097;font-size:12px}.tabs{display:flex;flex-wrap:wrap;gap:7px;border-bottom:1px solid #dde5ed;margin:22px 0 17px}.tab{border:0;background:transparent;padding:13px 17px;color:#586a80;border-bottom:3px solid transparent}.tab.active{color:#145eaa;border-color:#1464b4;font-weight:700}.page{display:none}.page.active{display:block}.grid{display:grid;grid-template-columns:1.2fr 1fr;gap:16px}.panel{padding:20px}.field{display:flex;flex-direction:column;gap:7px;margin:0 0 13px}.field label{font-size:12px;font-weight:650;color:#52667a}.field input,.field select,.field textarea{width:100%;border:1px solid #dbe3ef;border-radius:7px;background:#fff;padding:10px;color:#23374e}.field textarea{min-height:65px}.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}.viewer{background:#0d1625;border-radius:10px;overflow:hidden;position:relative;padding:10px}.viewer svg{display:block;width:100%;max-height:340px}.viewer-note{position:absolute;top:16px;left:18px;color:#c5d8ec;font-size:11px;background:#111d2d99;padding:5px 8px;border-radius:5px}.legend{display:flex;gap:14px;color:#63758d;font-size:12px;flex-wrap:wrap;margin-top:12px}.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px}.btn{background:#155ea6;color:white;border:1px solid #155ea6;border-radius:8px;padding:11px 16px;font-weight:700}.btn.secondary{background:white;color:#185b99;border-color:#b9cee3}.btn:disabled{opacity:.5;cursor:not-allowed}.actions{display:flex;flex-wrap:wrap;gap:9px;align-items:center;margin-top:16px}.small{font-size:12px;color:#708097}.kv{display:grid;grid-template-columns:1fr 1fr;gap:10px}.kv div{padding:12px;background:#f5f8fc;border-radius:8px}.kv span{display:block;color:#78879a;font-size:11px;margin-bottom:5px}.kv b{color:#253950;font-size:13px}.notice{background:#eff6ff;color:#315c85;padding:12px 14px;border-radius:8px;font-size:12px;line-height:1.5;margin-top:14px}.warning{background:#fff5e8;color:#895b18}.tablewrap{overflow:auto}table{border-collapse:collapse;width:100%;font-size:13px}th,td{text-align:left;padding:12px;border-bottom:1px solid #e8edf4}th{background:#f5f8fc;color:#587087}footer{padding:28px 0;text-align:center;color:#8090a3;font-size:12px}.check{display:flex;gap:8px;align-items:flex-start;padding:10px 0;color:#40566d}.check input{margin-top:3px}.report{line-height:1.65}.report h2{border-bottom:1px solid #dae2ed;padding-bottom:7px;margin-top:22px}.report p{margin:8px 0}.report .report-title{text-align:center;margin-bottom:25px}.report .report-title h1{font-size:23px}.chart{display:flex;align-items:flex-end;gap:14px;height:125px;padding:12px 10px 0;border-bottom:1px solid #d3dfeb}.barcol{flex:1;text-align:center;font-size:11px;color:#60758d}.bar{margin:0 auto 5px;background:#4988c8;width:62%;border-radius:6px 6px 0 0;min-height:6px}.print-only{display:none}.hidden{display:none!important}
 @media(max-width:800px){.grid{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,1fr)}.wrap{padding:0 12px}.panel{padding:15px}}
-@media print{body{background:white;color:black}header,.tabs,.stats,.nonprint,.actions,footer,#overview,#summary,#patient,#verify{display:none!important}.wrap{max-width:none;padding:0;margin:0}#report{display:block!important}.panel{border:none;box-shadow:none;padding:0}.print-only{display:block!important}button{display:none!important}}
+@media print{:root,body{background:white;color:black}header,.tabs,.stats,.nonprint,.actions,footer,#overview,#summary,#patient,#verify{display:none!important}.wrap{max-width:none;padding:0;margin:0}#report{display:block!important}.panel{border:none;box-shadow:none;padding:0}.print-only{display:block!important}button{display:none!important}}
 
 [hidden]{display:none!important}
 .upload-panel{display:grid;grid-template-columns:2fr 1fr auto;align-items:center;gap:10px;margin-top:16px;padding:14px 18px}
@@ -20,14 +20,14 @@ progress{width:100%;accent-color:#34619b}#report-notes{white-space:pre-wrap}
 #overview .grid>.panel{min-width:0}#chart{display:grid;grid-template-columns:repeat(auto-fit,minmax(48px,1fr));height:auto;max-height:300px;overflow:auto;gap:10px 8px}
 #chart .bar-track{height:96px;display:flex;align-items:flex-end}#chart .bar{margin:0 auto 4px;min-height:0}
 @media(max-width:560px){.upload-panel{grid-template-columns:1fr}.upload-panel .btn{justify-self:start}}
-@media print{.print-panes{max-width:420px;break-inside:avoid}.print-panes img{print-color-adjust:exact}}
+@media print{.report-nodule{break-inside:avoid}.report h2{break-after:avoid}.print-panes{max-width:420px}.print-panes img{print-color-adjust:exact}}
 @media print{body:not(.report-ready) #report{display:none!important}}
 </style>
 </head>
 <body>
 <header><div class="logo">LungScope <span class="muted" style="font-size:12px;font-weight:500">| CT Analysis</span></div><div id="run-label" class="tag">RESEARCH · NOT FOR CLINICAL USE</div></header>
 <main class="wrap">
-<h1>Lung Nodule Analysis Dashboard</h1><p class="sub">Review detected nodules, classifier overlays and image-derived measurements.</p>
+<h1 class="nonprint">Lung Nodule Analysis Dashboard</h1><p class="sub nonprint">Review detected nodules, classifier overlays and image-derived measurements.</p>
 <form id="upload" class="panel nonprint upload-panel">
   <div class="field"><label for="scan-files">Upload a chest CT</label><input id="scan-files" type="file" required multiple accept=".zip,.mhd,.raw,.zraw"><small>DICOM series ZIP or .mhd and .raw / .zraw</small></div>
   <div class="field"><label for="api-token">Access token (if configured)</label><input id="api-token" type="password" autocomplete="off"></div>
@@ -431,7 +431,9 @@ async function renderReport() {
     }));
     if(version!==reportSequence || !approved) return;
     for(const {n,sources} of items) {
+      const evidence=document.createElement('div');
       const row=document.createElement('div'), caption=document.createElement('p');
+      evidence.className='report-nodule';
       row.className='print-panes'; caption.textContent=`Nodule ${idOf(n)} · source slice ${n.source_slice_index+1}`;
       for(const [index,source] of sources.entries()) {
         const figure=document.createElement('figure'), img=document.createElement('img'), label=document.createElement('figcaption');
@@ -440,7 +442,8 @@ async function renderReport() {
         img.src=url; img.alt=['CT','CT + mask','CT + Grad-CAM'][index]; label.textContent=img.alt;
         figure.append(img,label); row.append(figure);
       }
-      section.append(caption,row);
+      evidence.append(caption,row);
+      section.append(evidence);
     }
     await Promise.all([...section.querySelectorAll('img')].map(img=>img.decode()));
     if(version===reportSequence && approved) {
