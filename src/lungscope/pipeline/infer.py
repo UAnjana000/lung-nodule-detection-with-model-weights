@@ -17,7 +17,13 @@ from lungscope.io.geometry import crop_roi, voxel_to_world, world_to_voxel
 from lungscope.io.load import load_scan
 from lungscope.measure.geometry import _largest_component, measure_nodule
 from lungscope.models.classifier import split_outputs
-from lungscope.preprocess.lungmask import LungMaskParameters, describe_location, lung_mask, split_sides
+from lungscope.preprocess.lungmask import (
+    LungMaskParameters,
+    candidate_in_lung,
+    describe_location,
+    lung_mask,
+    split_sides,
+)
 from lungscope.preprocess.pipeline import _ras_geometry, window_hu
 from lungscope.settings import get_settings
 from lungscope.train.detector import _prediction_centres, prepare_detector_image
@@ -118,13 +124,14 @@ class Pipeline:
         nodules = []
         if candidates:
             report("Identifying lungs")
-            parameters = LungMaskParameters(**self.entries["detector"]["preprocessing"].get("lung_mask", {}))
+            preprocessing = self.entries["detector"]["preprocessing"]
+            parameters = LungMaskParameters(**preprocessing.get("lung_mask", {}))
+            margin = float(preprocessing.get("lung_candidate_margin_mm", 0.0))
             lungs = lung_mask(scan, config=parameters)
             sides = split_sides(lungs, scan=scan)
             for candidate in sorted(candidates, key=lambda value: value["score"], reverse=True):
                 centre = candidate["center_xyz"]
-                index = tuple(int(round(v)) for v in world_to_voxel(scan, centre))
-                if any(v < 0 or v >= n for v, n in zip(index, scan.shape_zyx)) or not lungs[index]:
+                if not candidate_in_lung(scan, lungs, centre, margin_mm=margin):
                     continue
                 nodule_id = len(nodules) + 1
                 report(f"Analyzing nodule {nodule_id}")

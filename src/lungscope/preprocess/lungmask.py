@@ -33,6 +33,32 @@ class LungMaskParameters:
     opening_iters: int = 2
 
 
+def candidate_in_lung(scan, mask: np.ndarray, centre_xyz, *, margin_mm: float = 0.0) -> bool:
+    """Keep in-volume centres in the lung or within the stated distance of a lung voxel centre."""
+    from lungscope.io.geometry import world_to_voxel
+
+    if not np.isfinite(margin_mm) or margin_mm < 0:
+        raise ValueError("lung candidate margin must be finite and nonnegative")
+    voxel = np.asarray(world_to_voxel(scan, centre_xyz))
+    index = np.rint(voxel).astype(int)
+    shape = np.asarray(mask.shape)
+    if ((index < 0) | (index >= shape)).any():
+        return False
+    if mask[tuple(index)]:
+        return True
+    if margin_mm == 0:
+        return False
+
+    # Bound the search by projecting a world-space sphere onto the index axes.
+    linear = scan.affine[:3, :3]
+    reach = margin_mm * np.linalg.norm(np.linalg.inv(linear), axis=1)
+    lower = np.maximum(np.floor(voxel - reach).astype(int), 0)
+    upper = np.minimum(np.ceil(voxel + reach).astype(int) + 1, shape)
+    region = tuple(slice(start, stop) for start, stop in zip(lower, upper))
+    offsets_mm = (np.argwhere(mask[region]) + lower - voxel) @ linear.T
+    return bool((np.square(offsets_mm).sum(axis=1) <= margin_mm ** 2).any())
+
+
 def lung_mask(scan, *, config=None) -> np.ndarray:
     """A boolean ``(Z, Y, X)`` mask of both lungs.
 

@@ -185,6 +185,24 @@ def test_lung_mask_finds_two_components_of_similar_size(phantom) -> None:
     assert 0.8 <= ratio <= 1.25, f"the lungs are lopsided: {left.sum()} vs {right.sum()}"
 
 
+def test_candidate_lung_margin_uses_physical_distance() -> None:
+    from lungscope.io.geometry import Scan, voxel_to_world
+    from lungscope.preprocess.lungmask import candidate_in_lung
+
+    mask = np.zeros((8, 8, 8), dtype=bool)
+    mask[1, 3, 0] = True
+    direction = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+    scan = Scan(mask, (1.0, 1.5, 4.0), (25.0, 1.0, -10.0), direction=direction)
+    assert candidate_in_lung(scan, mask, voxel_to_world(scan, (1, 3, 0)))
+    point = voxel_to_world(scan, (1, 3, 2.75))
+    assert not candidate_in_lung(scan, mask, point)
+    assert candidate_in_lung(scan, mask, point, margin_mm=3.0)
+    assert not candidate_in_lung(scan, mask, voxel_to_world(scan, (2, 3, 0)), margin_mm=3.0)
+    assert not candidate_in_lung(scan, mask, voxel_to_world(scan, (1, 3, -1)), margin_mm=3.0)
+    with pytest.raises(ValueError, match="finite and nonnegative"):
+        candidate_in_lung(scan, mask, point, margin_mm=float("nan"))
+
+
 def test_describe_location_puts_each_phantom_sphere_on_the_right_side(
     phantom, spheres
 ) -> None:
