@@ -97,7 +97,8 @@ def main(argv=None):
     parser.add_argument("--phase", choices=("overfit", "trial", "full"), required=True)
     parser.add_argument("--run-name", required=True)
     parser.add_argument("--epochs", required=True, type=int)
-    parser.add_argument("--updates-per-epoch", type=int)
+    parser.add_argument("--updates-per-epoch", type=int, help="sample draws per epoch")
+    parser.add_argument("--gradient-accumulation", type=int, help="segmenter crops per effective optimizer step")
     parser.add_argument("--stop-after-epoch", type=int)
     parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
     parser.add_argument("--recipe", choices=("none", "mix"), default="none")
@@ -132,6 +133,10 @@ def main(argv=None):
     }
     if args.updates_per_epoch:
         cfg["updates_per_epoch"] = args.updates_per_epoch
+    if args.gradient_accumulation is not None:
+        if args.task != "segmenter" or args.gradient_accumulation < 1:
+            raise ValueError("gradient accumulation must be positive and applies to the segmenter")
+        cfg["gradient_accumulation"] = args.gradient_accumulation
     if args.lambda_ce is not None:
         if args.task != "segmenter" or args.lambda_ce <= 0:
             raise ValueError("--lambda-ce must be positive and applies to the segmenter")

@@ -21,11 +21,12 @@ from lungscope.eval.seg_metrics import crop_with_jitter, evaluate_segmenter, win
 from lungscope.models.segmenter import build_segmenter
 from lungscope.train.common import (
     EpochRun,
+    apply_optimizer_step,
+    backward_training_loss,
     initialize_model,
     load_yaml,
     seed_training,
     training_device,
-    update_parameters,
 )
 from lungscope.train.nodule_data import OnlineNoduleTransform, load_nodule_record, nodule_records
 
@@ -119,6 +120,10 @@ def train(
         focused_slice = (slice(None), slice(None), *(slice(offset, offset + focus_size),) * 3)
         focused_loss = DiceCELoss(sigmoid=True)
     updates = int(cfg.get("updates_per_epoch", len(records)))
+    accumulation = cfg.get("gradient_accumulation", 1)
+    if type(accumulation) is not int or accumulation < 1:
+        raise ValueError("segmenter gradient accumulation must be a positive integer")
+    step_attempts = (updates + accumulation - 1) // accumulation
     interval = int(cfg.get("validate_every", 1))
     patience = int(cfg.get("patience", epochs))
     end = min(epochs, stop_after_epoch) if stop_after_epoch is not None else epochs
@@ -153,17 +158,24 @@ def train(
                 loss = loss_fn(logits.float(), target)
                 if focused_slice is not None:
                     loss = loss + focused_loss(logits[focused_slice].float(), target[focused_slice])
-            value, applied = update_parameters(loss, opt, scaler, inspect=run.step == 0)
+            group_offset = draw % accumulation
+            group_size = min(accumulation, updates - draw + group_offset)
+            value = backward_training_loss(loss, opt, scaler, reset=group_offset == 0, divisor=group_size)
+            losses.append(value)
+            if group_offset + 1 < group_size:
+                continue
+            applied = apply_optimizer_step(opt, scaler, inspect=run.step == 0)
             if run.step == 0 and applied:
                 print(f"TRAIN_UPDATE segmenter {inputs.device} {tuple(inputs.shape)} "
                       f"input={inputs.dtype} logits={logits.dtype} amp={amp}", flush=True)
             run.step += int(applied)
             skipped += int(not applied)
-            losses.append(value)
-        if skipped == updates:
+        if skipped == step_attempts:
             raise RuntimeError("segmenter applied no optimizer updates")
-        metrics = {"loss": float(np.mean(losses)), "epoch_updates": updates - skipped,
+        metrics = {"loss": float(np.mean(losses)), "epoch_updates": step_attempts - skipped,
                    "amp_skipped": skipped, "recipe": cfg["recipe"], "offline": cfg["use_offline_aug"]}
+        if accumulation > 1:
+            metrics.update(epoch_crops=updates, gradient_accumulation=accumulation)
         if near_draws is not None:
             metrics["near_jitter_attempts"] = int(near_draws.sum())
         score = None

@@ -76,11 +76,18 @@ def digest_object(value) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
-def update_parameters(loss, optimizer, scaler, *, inspect=False) -> tuple[float, bool]:
+def backward_training_loss(loss, optimizer, scaler, *, reset=True, divisor=1) -> float:
+    """Add one normalized loss to the active optimizer gradient group."""
     if not bool(torch.isfinite(loss)):
         raise RuntimeError("non-finite training loss")
-    optimizer.zero_grad(set_to_none=True)
-    scaler.scale(loss).backward()
+    if reset:
+        optimizer.zero_grad(set_to_none=True)
+    scaler.scale(loss if divisor == 1 else loss / divisor).backward()
+    return float(loss.detach())
+
+
+def apply_optimizer_step(optimizer, scaler, *, inspect=False) -> bool:
+    """Apply the optimizer once and report whether AMP skipped the step."""
     probe = None
     if inspect:
         for group in optimizer.param_groups:
@@ -96,7 +103,12 @@ def update_parameters(loss, optimizer, scaler, *, inspect=False) -> tuple[float,
     applied = scaler.get_scale() >= scale
     if inspect and applied and (probe is None or torch.equal(probe[0].detach(), probe[1])):
         raise RuntimeError("training backward pass did not change the inspected parameter")
-    return float(loss.detach()), applied
+    return applied
+
+
+def update_parameters(loss, optimizer, scaler, *, inspect=False) -> tuple[float, bool]:
+    value = backward_training_loss(loss, optimizer, scaler)
+    return value, apply_optimizer_step(optimizer, scaler, inspect=inspect)
 
 
 class EpochRun:

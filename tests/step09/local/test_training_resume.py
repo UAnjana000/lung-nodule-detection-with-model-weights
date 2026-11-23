@@ -1,5 +1,6 @@
 """Small CPU fixtures that exercise the production epoch loops."""
 
+import copy
 import json
 import subprocess
 import time
@@ -13,7 +14,7 @@ import torch
 from lungscope.data.splits import load_split
 from lungscope.settings import reload_settings
 from lungscope.train import classifier, detector, segmenter
-from lungscope.train.common import _rclone_copyto
+from lungscope.train.common import _rclone_copyto, apply_optimizer_step, backward_training_loss, update_parameters
 
 
 @pytest.fixture
@@ -64,6 +65,27 @@ def test_checkpoint_upload_retries_process_timeout_once(tmp_path, monkeypatch):
     assert "--checksum" in attempts[0][0]
 
 
+def test_accumulated_gradient_matches_short_final_batch():
+    torch.manual_seed(17)
+    batched = torch.nn.Linear(2, 1)
+    accumulated = copy.deepcopy(batched)
+    optimizer = torch.optim.SGD(accumulated.parameters(), lr=0.01)
+    reference = torch.optim.SGD(batched.parameters(), lr=0.01)
+    scaler = torch.amp.GradScaler("cpu", enabled=False)
+    inputs = torch.tensor([[1.0, 2.0], [0.5, -1.0], [2.0, 0.0]])
+    targets = torch.tensor([[0.0], [2.0], [1.0]])
+    for indices in (slice(0, 2), slice(2, 3)):
+        batch, labels = inputs[indices], targets[indices]
+        loss = torch.nn.functional.mse_loss(batched(batch), labels)
+        update_parameters(loss, reference, scaler)
+        for index, (sample, label) in enumerate(zip(batch, labels)):
+            loss = torch.nn.functional.mse_loss(accumulated(sample), label)
+            backward_training_loss(loss, optimizer, scaler, reset=index == 0, divisor=len(batch))
+        assert apply_optimizer_step(optimizer, scaler, inspect=True)
+    for actual, expected in zip(accumulated.parameters(), batched.parameters()):
+        torch.testing.assert_close(actual, expected)
+
+
 def compare_resume(trainer, cfg, root, **kwargs):
     cfg = {**cfg, "device": "cpu", "epochs": 2, "seed": 17}
     resumed_cfg = {**cfg, "run_name": "resumed"}
@@ -82,6 +104,7 @@ def compare_resume(trainer, cfg, root, **kwargs):
     for key in ("state_dict", "optimizer", "scheduler", "scaler", "step"):
         equal_state(ref[key], resumed[key])
     assert torch.equal(ref["rng"]["torch"], resumed["rng"]["torch"])
+    return first, final
 
 
 def test_detector_epoch_resume(training_root):
@@ -107,6 +130,7 @@ def test_detector_epoch_resume(training_root):
     pytest.param("segmenter", {}, id="segmenter"),
     pytest.param("segmenter", {"radial_jitter": True, "near_jitter": {"radius_mm": 1.0, "fraction": 0.75}},
                  id="segmenter-near-jitter"),
+    pytest.param("segmenter", {"gradient_accumulation": 2, "updates_per_epoch": 3}, id="segmenter-accumulation"),
     pytest.param("classifier", {}, id="classifier"),
 ])
 def test_nodule_epoch_resume(training_root, task, options):
@@ -128,5 +152,8 @@ def test_nodule_epoch_resume(training_root, task, options):
         if task == "segmenter" else {"widen_factor": 0.125, "conv1_t_size": 3}
     )
     trainer = segmenter.train if task == "segmenter" else classifier.train
-    compare_resume(trainer, {"input_size": 24, "arch_args": arch, "recipe": "mix",
-                             "jitter_mm": 3, "updates_per_epoch": 2, **options}, training_root)
+    first, final = compare_resume(trainer, {"input_size": 24, "arch_args": arch, "recipe": "mix",
+                                         "jitter_mm": 3, "updates_per_epoch": 2, **options}, training_root)
+    if "gradient_accumulation" in options:
+        assert first["steps"] == 2 and final["steps"] == 4
+        assert final["epoch_updates"] == 2 and final["epoch_crops"] == 3
