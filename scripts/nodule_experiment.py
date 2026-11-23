@@ -99,6 +99,7 @@ def main(argv=None):
     parser.add_argument("--epochs", required=True, type=int)
     parser.add_argument("--updates-per-epoch", type=int, help="sample draws per epoch")
     parser.add_argument("--gradient-accumulation", type=int, help="segmenter crops per effective optimizer step")
+    parser.add_argument("--original-crop-fraction", type=float, help="segmenter draw fraction from original crops")
     parser.add_argument("--stop-after-epoch", type=int)
     parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
     parser.add_argument("--recipe", choices=("none", "mix"), default="none")
@@ -138,6 +139,10 @@ def main(argv=None):
         if args.task != "segmenter" or args.gradient_accumulation < 1:
             raise ValueError("gradient accumulation must be positive and applies to the segmenter")
         cfg["gradient_accumulation"] = args.gradient_accumulation
+    if args.original_crop_fraction is not None:
+        if args.task != "segmenter" or not args.offline or not 0 < args.original_crop_fraction < 1:
+            raise ValueError("the original crop fraction requires a segmenter run with offline crops")
+        cfg["original_crop_fraction"] = args.original_crop_fraction
     if args.lambda_ce is not None:
         if args.task != "segmenter" or args.lambda_ce <= 0:
             raise ValueError("--lambda-ce must be positive and applies to the segmenter")

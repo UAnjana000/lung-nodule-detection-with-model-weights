@@ -86,6 +86,15 @@ def test_accumulated_gradient_matches_short_final_batch():
         torch.testing.assert_close(actual, expected)
 
 
+def test_segmenter_crop_mix_preserves_order_and_exact_quotas():
+    order = np.array([2, 5, 1, 4, 0, 3, 6])
+    original = np.array([True, True, False, False, False, False, True])
+    indices = segmenter._sample_crop_mix(order, original, original_count=2, crop_count=5)
+    assert indices.tolist() == [2, 5, 1, 4, 0]
+    indices = segmenter._sample_crop_mix(order, original, original_count=2, crop_count=3)
+    assert indices.tolist() == [2, 1, 0]
+
+
 def compare_resume(trainer, cfg, root, **kwargs):
     cfg = {**cfg, "device": "cpu", "epochs": 2, "seed": 17}
     resumed_cfg = {**cfg, "run_name": "resumed"}

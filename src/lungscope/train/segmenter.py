@@ -31,6 +31,15 @@ from lungscope.train.common import (
 from lungscope.train.nodule_data import OnlineNoduleTransform, load_nodule_record, nodule_records
 
 
+def _sample_crop_mix(order, original, *, original_count, crop_count):
+    """Take quota-matched crops in their original shuffled order."""
+    ordered_original = original[order]
+    ordered_offline = ~ordered_original
+    take_original = ordered_original & (np.cumsum(ordered_original) <= original_count)
+    take_offline = ordered_offline & (np.cumsum(ordered_offline) <= crop_count - original_count)
+    return order[take_original | take_offline]
+
+
 def _tiny_steps(steps: int) -> list[float]:
     torch.manual_seed(0)
     model = build_segmenter({"init_filters": 8, "blocks_down": (1, 1), "blocks_up": (1,)})
@@ -131,6 +140,15 @@ def train(
     end = min(epochs, stop_after_epoch) if stop_after_epoch is not None else epochs
     if not 0 < updates <= len(records) or min(interval, patience, epochs) < 1:
         raise ValueError("invalid segmenter epoch, evaluation or update budget")
+    original_fraction = cfg.get("original_crop_fraction")
+    if original_fraction is not None:
+        if not cfg["use_offline_aug"] or not 0 < original_fraction < 1:
+            raise ValueError("an original crop fraction needs mixed original and offline records")
+        original = np.array([not row["offline"] for row in records])
+        original_count = round(updates * original_fraction)
+        offline_count = updates - original_count
+        if not (0 < original_count <= original.sum() and 0 < offline_count <= (~original).sum()):
+            raise ValueError("the original and offline crop quotas exceed the available epoch budget")
     for epoch in range(run.epoch + 1, end + 1):
         if overfit and run.best is not None and run.best[0] >= 0.90:
             break
@@ -143,7 +161,11 @@ def train(
             near_draws = np.random.default_rng([seed, epoch, 1]).random(updates) < near_fraction
         losses = []
         skipped = 0
-        for draw, index in enumerate(rng.permutation(len(records))[:updates]):
+        order = rng.permutation(len(records))
+        indices = order[:updates]
+        if original_fraction is not None:
+            indices = _sample_crop_mix(order, original, original_count=original_count, crop_count=updates)
+        for draw, index in enumerate(indices):
             case = load_nodule_record(records[index])
             if not np.allclose(case["spacing_xyz"], 1.0):
                 raise ValueError("segmenter training expects 1 mm nodule crops")
@@ -178,6 +200,8 @@ def train(
                    "amp_skipped": skipped, "recipe": cfg["recipe"], "offline": cfg["use_offline_aug"]}
         if accumulation > 1:
             metrics.update(epoch_crops=updates, gradient_accumulation=accumulation)
+        if original_fraction is not None:
+            metrics.update(original_crop_attempts=original_count, offline_crop_attempts=offline_count)
         if near_draws is not None:
             metrics["near_jitter_attempts"] = int(near_draws.sum())
         score = None
