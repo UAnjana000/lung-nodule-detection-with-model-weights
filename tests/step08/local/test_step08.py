@@ -348,6 +348,30 @@ def test_get_train_transforms_returns_a_monai_compose() -> None:
     assert len(empty.transforms) == 0
 
 
+def test_online_translation_cap_preserves_image_mask_alignment(config, monkeypatch) -> None:
+    from copy import deepcopy
+
+    pytest.importorskip("monai")
+    from lungscope.augment import AugmentConfig
+    from lungscope.augment import online
+
+    values = deepcopy(config.raw)
+    values["online"]["transforms"] = ["translation"]
+    values["transforms"]["translation"]["prob"] = 1.0
+    monkeypatch.setattr(online, "get_augment_config", lambda: AugmentConfig(raw=values))
+    mask = np.zeros((1, 21, 21, 21), dtype=np.float32)
+    mask[:, 8:13, 8:13, 8:13] = 1.0
+    default = online.get_train_transforms("segmenter", "mix")
+    stopped = online.get_train_transforms("segmenter", "mix", translation_max_vox=0.0)
+    default.set_random_state(seed=17)
+    stopped.set_random_state(seed=17)
+    default_result = default({"image": mask.copy(), "mask": mask.copy()})
+    stopped_result = stopped({"image": mask.copy(), "mask": mask.copy()})
+    assert not np.array_equal(default_result["mask"], mask)
+    assert np.array_equal(stopped_result["mask"], mask)
+    np.testing.assert_allclose(stopped_result["image"], mask, atol=1e-5)
+
+
 # ============================================== one draw, applied to both arrays
 
 

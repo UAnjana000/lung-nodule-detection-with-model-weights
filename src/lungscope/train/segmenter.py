@@ -90,7 +90,9 @@ def train(
             raise ValueError("segmenter overfit needs eight or more original, unaugmented training cases")
         records = [records[index] for index in np.random.default_rng(seed).choice(len(records), 8, replace=False)]
     validation = records if overfit else nodule_records("val")
-    transform = OnlineNoduleTransform("segmenter", cfg["recipe"], seed)
+    transform = OnlineNoduleTransform(
+        "segmenter", cfg["recipe"], seed, translation_max_vox=cfg.get("online_translation_max_vox"),
+    )
     run = EpochRun(
         "segmenter", cfg, model, opt, [records, validation, transform.configuration],
         resume=resume, scheduler=scheduler, scaler=scaler,

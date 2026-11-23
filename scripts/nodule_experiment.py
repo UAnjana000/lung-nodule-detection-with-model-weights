@@ -114,6 +114,7 @@ def main(argv=None):
     parser.add_argument("--positive-weight", type=float, help="positive BCE weight for a distinct segmenter trial")
     parser.add_argument("--dice-squared", action="store_true", help="square the Dice denominator terms for a segmenter trial")
     parser.add_argument("--radial-jitter", action="store_true", help="bound segmenter crop jitter by its physical radius")
+    parser.add_argument("--online-translation-max-vox", type=float, help="cap online segmenter translation in 1 mm voxels")
     parser.add_argument("--near-jitter", nargs=2, type=float, metavar=("RADIUS_MM", "FRACTION"),
                         help="use a smaller jitter radius for a fraction of segmenter draws")
     parser.add_argument("--foreground-prior", type=float, help="segmenter output bias initialization probability")
@@ -153,6 +154,10 @@ def main(argv=None):
         if args.task != "segmenter":
             raise ValueError("--radial-jitter applies to the segmenter")
         cfg["radial_jitter"] = True
+    if args.online_translation_max_vox is not None:
+        if args.task != "segmenter" or not math.isfinite(args.online_translation_max_vox):
+            raise ValueError("the online translation cap must be finite and applies to the segmenter")
+        cfg["online_translation_max_vox"] = args.online_translation_max_vox
     if args.near_jitter is not None:
         radius, fraction = args.near_jitter
         if (args.task != "segmenter" or args.phase == "overfit" or not args.radial_jitter

@@ -95,12 +95,12 @@ def load_nodule_record(record: dict) -> dict:
 
 
 class OnlineNoduleTransform:
-    def __init__(self, task: str, recipe: str, seed: int):
+    def __init__(self, task: str, recipe: str, seed: int, *, translation_max_vox: float | None = None):
         from lungscope.augment import get_augment_config
 
         self.plan = transform_plan(task, recipe)
         self.configuration = get_augment_config().raw if self.plan else None
-        self.transform = get_train_transforms(task, recipe)
+        self.transform = get_train_transforms(task, recipe, translation_max_vox=translation_max_vox)
         self.seed = seed
 
     def __call__(self, image, mask, epoch: int, draw: int):

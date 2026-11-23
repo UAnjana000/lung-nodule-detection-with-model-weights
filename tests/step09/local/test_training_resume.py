@@ -131,6 +131,7 @@ def test_detector_epoch_resume(training_root):
     pytest.param("segmenter", {"radial_jitter": True, "near_jitter": {"radius_mm": 1.0, "fraction": 0.75}},
                  id="segmenter-near-jitter"),
     pytest.param("segmenter", {"gradient_accumulation": 2, "updates_per_epoch": 3}, id="segmenter-accumulation"),
+    pytest.param("segmenter", {"online_translation_max_vox": 0.0}, id="segmenter-translation-cap"),
     pytest.param("classifier", {}, id="classifier"),
 ])
 def test_nodule_epoch_resume(training_root, task, options):

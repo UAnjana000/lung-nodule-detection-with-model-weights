@@ -758,7 +758,7 @@ def transform_plan(model_name: str, recipe: str) -> tuple[str, ...]:
     return tuple(name for name in config.online_transforms if name in available)
 
 
-def _build_transform(name: str, config: AugmentConfig, profile: str | None):
+def _build_transform(name: str, config: AugmentConfig, profile: str | None, *, translation_max_vox: float | None = None):
     """One MONAI dictionary transform for ``name``, with its numbers read from the config.
 
     Every transform here takes ``keys=["image", "mask"]`` for the geometric ones and
@@ -808,7 +808,7 @@ def _build_transform(name: str, config: AugmentConfig, profile: str | None):
 
     if name == "translation":
         # MONAI specifies RandAffined translation in voxels.
-        maximum = float(params["max_vox"])
+        maximum = float(params["max_vox"]) if translation_max_vox is None else translation_max_vox
         return _rand_affined(
             keys=both,
             prob=float(params["prob"]),
@@ -846,7 +846,7 @@ def _build_transform(name: str, config: AugmentConfig, profile: str | None):
 
 
 
-def get_train_transforms(model_name: str, recipe: str):
+def get_train_transforms(model_name: str, recipe: str, *, translation_max_vox: float | None = None):
     """The online training pipeline for one model and one recipe, as a MONAI ``Compose``.
 
     ``model_name`` is ``detector``, ``segmenter`` or ``classifier``; ``recipe`` is ``none``,
@@ -858,13 +858,22 @@ def get_train_transforms(model_name: str, recipe: str):
     The classifier profile is what keeps its intensity changes mild (`ARCHITECTURE.md` 5.5):
     absolute HU carries the solidity and calcification signal, so a 20 HU shift would move a
     ground-glass nodule towards soft tissue.
+
+    An optional translation cap reduces the online affine displacement when crop jitter
+    already provides detector offsets. The other affine and intensity settings stay active.
     """
     config = get_augment_config()
     plan = transform_plan(model_name, recipe)
     profile = config.profile_for(model_name)
+    if translation_max_vox is not None:
+        maximum = float(config.transform("translation", profile)["max_vox"])
+        if "translation" not in plan or not 0 <= translation_max_vox <= maximum:
+            raise ValueError("translation cap requires an online translation and must be within its configured range")
     if not plan:
         return _monai()["Compose"]([])
-    return _monai()["Compose"]([_build_transform(name, config, profile) for name in plan])
+    return _monai()["Compose"]([
+        _build_transform(name, config, profile, translation_max_vox=translation_max_vox) for name in plan
+    ])
 
 
 __all__ = [
