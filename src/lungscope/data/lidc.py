@@ -201,8 +201,10 @@ def default_database() -> Path:
     return Path(pylidc.__file__).parent / "pylidc.sqlite"
 
 
-def load_annotations(database: Path | None = None) -> tuple[dict, dict]:
-    """Read the annotation tables once.
+def load_annotations(
+    database: Path | None = None, *, scan_ids: tuple[int, ...] | None = None,
+) -> tuple[dict, dict]:
+    """Read annotation tables, optionally restricted to the requested scan IDs.
 
     Returns ``(scans, annotations)`` where ``scans`` maps ``scan_id -> row`` and
     ``annotations`` maps ``scan_id -> [Annotation, ...]``. Grouping here rather than per scan
@@ -215,19 +217,29 @@ def load_annotations(database: Path | None = None) -> tuple[dict, dict]:
     if not database.is_file():
         raise FileNotFoundError(f"no pylidc database at {database}; is pylidc installed?")
 
+    parameters = () if scan_ids is None else tuple(dict.fromkeys(scan_ids))
+    if scan_ids is not None and not parameters:
+        return {}, {}
+    placeholders = ",".join("?" for _ in parameters)
+    scan_filter = f" where id in ({placeholders})" if parameters else ""
+    annotation_filter = f" where scan_id in ({placeholders})" if parameters else ""
+    contour_filter = (
+        f" where annotation_id in (select id from annotations{annotation_filter})" if parameters else ""
+    )
     connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
     try:
         scan_rows = connection.execute(
             "select id, patient_id, series_instance_uid, slice_thickness, pixel_spacing "
-            "from scans"
+            "from scans" + scan_filter, parameters,
         ).fetchall()
         annotation_rows = connection.execute(
             "select id, scan_id, texture, calcification, subtlety, internalStructure, "
-            "sphericity, margin, lobulation, spiculation, malignancy from annotations"
+            "sphericity, margin, lobulation, spiculation, malignancy from annotations" + annotation_filter,
+            parameters,
         ).fetchall()
         contour_rows = connection.execute(
             "select annotation_id, inclusion, image_z_position, dicom_file_name, coords "
-            "from contours"
+            "from contours" + contour_filter, parameters,
         ).fetchall()
     finally:
         connection.close()
@@ -508,8 +520,8 @@ def consensus_mask(
 ) -> tuple[np.ndarray, tuple[slice, slice, slice]]:
     """The mask at least ``level`` of the cluster's readers agree on, plus its bounding box.
 
-    ``level=0.5`` with one reader is that reader's mask; with two readers it needs both; with
-    three it needs two. That is the 50% consensus ``ARCHITECTURE.md`` section 5.3 asks for.
+    ``level=0.5`` with one reader is that reader's mask; with two readers either reader
+    can include a voxel; with three it needs two. The threshold is inclusive.
 
     The consensus mask is stored on the cluster as ``voxel_mask`` and its bbox as
     ``bbox_zyx``, because both are needed for the table and for cropping later; recomputing

@@ -175,8 +175,7 @@ def build_nodule_table(
                     print(f"  skip {cluster.nodule_uid}: {exc}")
                 continue
             if not np.any(mask):
-                # Two readers whose polygons disagree completely produce an empty consensus;
-                # there is no lesion to learn from, so it is not a row.
+                # An empty consensus has no foreground to train on.
                 skipped["no_consensus"] += 1
                 continue
 
