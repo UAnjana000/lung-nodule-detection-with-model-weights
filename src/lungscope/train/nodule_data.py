@@ -103,7 +103,7 @@ class OnlineNoduleTransform:
         self.transform = get_train_transforms(task, recipe, translation_max_vox=translation_max_vox)
         self.seed = seed
 
-    def __call__(self, image, mask, epoch: int, draw: int):
+    def __call__(self, image, mask, epoch: int, draw: int, *, keep_mask_values: bool = False):
         if not self.plan:
             return np.asarray(image), np.asarray(mask)
         # zero padding in the transforms must represent air in HU space.
@@ -112,7 +112,8 @@ class OnlineNoduleTransform:
             "image": np.asarray(image, dtype=np.float32)[None] + 1024.0,
             "mask": np.asarray(mask, dtype=np.float32)[None],
         })
-        return np.asarray(pair["image"])[0] - 1024.0, np.asarray(pair["mask"])[0] != 0
+        values = np.asarray(pair["mask"])[0]
+        return np.asarray(pair["image"])[0] - 1024.0, values if keep_mask_values else values != 0
 
 
 def classifier_input(image: np.ndarray, windows, size: int = 64) -> np.ndarray:

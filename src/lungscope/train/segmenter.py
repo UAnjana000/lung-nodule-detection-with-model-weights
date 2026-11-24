@@ -17,6 +17,7 @@ import numpy as np
 import torch
 from monai.losses import DiceCELoss
 
+from lungscope.data.detector_shards import sha256_file
 from lungscope.eval.seg_metrics import crop_with_jitter, evaluate_segmenter, window_unit
 from lungscope.models.segmenter import build_segmenter
 from lungscope.train.common import (
@@ -29,6 +30,7 @@ from lungscope.train.common import (
     training_device,
 )
 from lungscope.train.nodule_data import OnlineNoduleTransform, load_nodule_record, nodule_records
+from lungscope.train.reader_votes import load_vote_archive, materialize_votes
 
 
 def _sample_crop_mix(order, original, *, original_count, crop_count):
@@ -65,7 +67,7 @@ def _tiny_steps(steps: int) -> list[float]:
 def train(
     cfg: dict, *, resume: bool = False, tiny: bool = False, recipe: str | None = None,
     use_offline_aug: bool = False, stop_after_epoch: int | None = None,
-    initial_checkpoint: Path | None = None,
+    initial_checkpoint: Path | None = None, reader_votes: Path | None = None,
 ) -> dict:
     cfg = {**cfg, "recipe": recipe or cfg.get("recipe", "mix"),
            "use_offline_aug": use_offline_aug or bool(cfg.get("use_offline_aug", False))}
@@ -94,6 +96,18 @@ def train(
     scaler = torch.amp.GradScaler(device.type, enabled=amp)
     records = nodule_records("train", offline=cfg["use_offline_aug"])
     overfit = bool(cfg.get("overfit", False))
+    vote_weight = float(cfg.get("reader_vote_loss_weight", 0.0))
+    if reader_votes is not None and (cfg["use_offline_aug"] or overfit or not 0 < vote_weight <= 1):
+        raise ValueError("reader votes require original training crops and a loss weight in (0, 1]")
+    if (reader_votes is None) != (vote_weight == 0):
+        raise ValueError("reader votes and their loss weight must be supplied together")
+    vote_records = {}
+    if reader_votes is not None:
+        vote_digest = sha256_file(reader_votes)
+        if cfg.get("reader_votes_sha256", vote_digest) != vote_digest:
+            raise ValueError("reader-vote archive differs from the training configuration")
+        cfg["reader_votes_sha256"] = vote_digest
+        vote_records = load_vote_archive(reader_votes)
     if overfit:
         if cfg["use_offline_aug"] or cfg["recipe"] != "none" or len(records) < 8:
             raise ValueError("segmenter overfit needs eight or more original, unaugmented training cases")
@@ -165,23 +179,44 @@ def train(
         indices = order[:updates]
         if original_fraction is not None:
             indices = _sample_crop_mix(order, original, original_count=original_count, crop_count=updates)
+        vote_updates = 0
+        if vote_records and any(records[index]["uid"] not in vote_records for index in indices):
+            raise ValueError("the reader-vote archive does not cover the scheduled training crops")
         for draw, index in enumerate(indices):
             case = load_nodule_record(records[index])
             if not np.allclose(case["spacing_xyz"], 1.0):
                 raise ValueError("segmenter training expects 1 mm nodule crops")
             radius = near_radius if near_draws is not None and near_draws[draw] else jitter
-            image, mask = crop_with_jitter(
-                case["image"], case["mask"], out, radius, float(case["spacing_xyz"][0]), rng,
+            vote_count = 1
+            supervision = case["mask"]
+            if vote_records:
+                supervision, vote_count = materialize_votes(vote_records[case["uid"]], supervision)
+            image, supervision = crop_with_jitter(
+                case["image"], supervision, out, radius, float(case["spacing_xyz"][0]), rng,
                 radial=radial_jitter,
             )
-            image, mask = transform(image, mask, epoch, draw)
+            if vote_count > 1:
+                image, supervision = transform(image, supervision, epoch, draw, keep_mask_values=True)
+                mask = supervision >= (vote_count + 1) // 2
+            else:
+                image, mask = transform(image, supervision, epoch, draw)
             inputs = torch.as_tensor(window_unit(image, *window), device=device)[None, None]
             target = torch.as_tensor(mask.astype(np.float32), device=device)[None, None]
+            vote_target = None
+            if vote_count > 1 and np.any((supervision > 0) & (supervision < vote_count)):
+                vote_target = torch.as_tensor(supervision / np.float32(vote_count), device=device)[None, None]
+                vote_updates += 1
             with torch.autocast(device.type, enabled=amp):
                 logits = model(inputs)
                 loss = loss_fn(logits.float(), target)
                 if focused_slice is not None:
                     loss = loss + focused_loss(logits[focused_slice].float(), target[focused_slice])
+                if vote_target is not None:
+                    disputed = (vote_target > 0) & (vote_target < 1)
+                    soft_loss = torch.nn.functional.binary_cross_entropy_with_logits(
+                        logits.float(), vote_target, reduction="none",
+                    )
+                    loss = loss + vote_weight * (soft_loss * disputed).sum() / disputed.sum()
             group_offset = draw % accumulation
             group_size = min(accumulation, updates - draw + group_offset)
             value = backward_training_loss(loss, opt, scaler, reset=group_offset == 0, divisor=group_size)
@@ -204,6 +239,8 @@ def train(
             metrics.update(original_crop_attempts=original_count, offline_crop_attempts=offline_count)
         if near_draws is not None:
             metrics["near_jitter_attempts"] = int(near_draws.sum())
+        if vote_records:
+            metrics["reader_vote_attempts"] = vote_updates
         score = None
         if epoch % interval == 0 or epoch == epochs:
             val = evaluate_segmenter(

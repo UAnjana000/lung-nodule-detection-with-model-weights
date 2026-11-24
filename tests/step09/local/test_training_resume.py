@@ -135,6 +135,44 @@ def test_detector_epoch_resume(training_root):
     }, training_root, cache_dir=cache)
 
 
+def test_segmenter_reader_votes_preserve_mask_and_resume(training_root):
+    size = 128
+    cache = training_root / "data" / "processed" / "nodules"
+    cache.mkdir(parents=True)
+    votes = np.zeros((size,) * 3, dtype=np.uint8)
+    votes[58:70, 59:69, 60:68] = 1
+    votes[60:68, 61:67, 62:66] = 2
+    votes[62:66, 62:66, 63:65] = 3
+    mask = votes >= 2
+    image = np.where(mask, 25, -850).astype(np.int16)
+    rows = []
+    for split in ("train", "val"):
+        patient = load_split(split).patient_id.iloc[0]
+        uid = f"{split}-votes"
+        np.savez(cache / f"{uid}.npz", image=image, mask=mask, spacing_xyz=np.ones(3))
+        rows.append({"patient_id": patient, "nodule_uid": uid, "solidity": "solid", "calcification": False})
+    pd.DataFrame(rows).to_parquet(training_root / "data" / "nodules.parquet")
+
+    transform = segmenter.OnlineNoduleTransform("segmenter", "mix", 107)
+    cropped = np.s_[52:76, 52:76, 52:76]
+    for draw in range(8):
+        image_hard, binary = transform(image[cropped], mask[cropped], 1, draw)
+        image_votes, transformed = transform(image[cropped], votes[cropped], 1, draw, keep_mask_values=True)
+        assert np.array_equal(image_hard, image_votes)
+        assert np.array_equal(binary, transformed >= 2)
+        assert set(np.unique(transformed)) <= {0, 1, 2, 3}
+
+    positions = np.flatnonzero(votes)
+    target_path = training_root / "votes.npz"
+    np.savez(target_path, nodule_uids=["train-votes"], reader_counts=[3], offsets=[0, len(positions)],
+             indices=positions, votes=votes.ravel()[positions])
+    first, final = compare_resume(segmenter.train, {
+        "input_size": 24, "arch_args": {"init_filters": 8, "blocks_down": [1, 1], "blocks_up": [1]},
+        "recipe": "mix", "jitter_mm": 3, "updates_per_epoch": 1, "reader_vote_loss_weight": 0.10,
+    }, training_root, reader_votes=target_path)
+    assert first["reader_vote_attempts"] == final["reader_vote_attempts"] == 1
+
+
 @pytest.mark.parametrize("task, options", [
     pytest.param("segmenter", {}, id="segmenter"),
     pytest.param("segmenter", {"radial_jitter": True, "near_jitter": {"radius_mm": 1.0, "fraction": 0.75}},

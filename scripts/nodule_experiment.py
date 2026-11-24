@@ -122,6 +122,8 @@ def main(argv=None):
     parser.add_argument("--evaluation-normalization", choices=("running", "per_crop"))
     parser.add_argument("--pooled-feature-size", type=int, help="centered layer4 pooling width for a classifier trial")
     parser.add_argument("--focused-loss-size", type=int, help="segmenter experiment with a supplemental centre loss")
+    parser.add_argument("--reader-votes", nargs=2, metavar=("TARGETS", "SHA256"),
+                        help="add disagreement supervision to a full segmenter experiment")
     parser.add_argument("--segmenter-filters", type=int, help="initial filter count for a SegResNet experiment")
     parser.add_argument("--balance-exponent", type=float, help="classifier weighting and sampling exponent")
     parser.add_argument("--learning-rate", type=float)
@@ -218,6 +220,15 @@ def main(argv=None):
             raise ValueError("solidity teacher file does not match its SHA-256")
         cfg.update(solidity_teacher_sha256=digest, solidity_teacher_loss_weight=0.5)
         training_options["solidity_teacher"] = target_path
+    if args.reader_votes is not None:
+        target_path, digest = args.reader_votes
+        if args.task != "segmenter" or args.phase != "full" or args.offline:
+            raise ValueError("reader votes require a full segmenter experiment using original training crops")
+        target_path = Path(target_path)
+        if sha256_file(target_path) != digest:
+            raise ValueError("reader-vote archive does not match its SHA-256")
+        cfg.update(reader_votes_sha256=digest, reader_vote_loss_weight=0.10)
+        training_options["reader_votes"] = target_path
     directory = get_settings().runs_dir / args.run_name
     directory.mkdir(parents=True, exist_ok=True)
     config_path = directory / "experiment.json"

@@ -17,15 +17,21 @@ from lungscope.preprocess.pipeline import _mask_scan, crop_at, load_mask_npz
 
 def check_case(root, row, scans, annotations):
     uid = row["nodule_uid"]
-    scan_id = row["scan_id"]
-    scan = scans[scan_id]
-    if (scan["patient_id"], scan["series_uid"]) != (row["patient_id"], row["series_uid"]):
-        raise ValueError(f"annotation series differs for {uid}")
     native = root / "native" / f"{uid}.npz"
     cached = root / "cached" / f"{uid}.npz"
     for path, key in ((native, "native_sha256"), (cached, "cached_sha256")):
         if sha256_file(path) != row[key]:
             raise ValueError(f"unexpected content for {path.name}")
+    measured, _ = reconstruct_votes(native, cached, row, scans, annotations)
+    return measured
+
+
+def reconstruct_votes(native, cached, row, scans, annotations):
+    uid = row["nodule_uid"]
+    scan_id = row["scan_id"]
+    scan = scans[scan_id]
+    if (scan["patient_id"], scan["series_uid"]) != (row["patient_id"], row["series_uid"]):
+        raise ValueError(f"annotation series differs for {uid}")
     hard_native, native_affine, spacing = load_mask_npz(native)
     with np.load(native) as artifact:
         if (str(artifact["series_uid"].item()), int(artifact["n_readers"].item())) != (
@@ -66,9 +72,9 @@ def check_case(root, row, scans, annotations):
     )
     counts = np.bincount(roi.array.ravel(), minlength=n_readers + 1).tolist()
     fraction = sum(counts[1:-1]) / sum(counts[1:]) if sum(counts[1:]) else 0.0
-    return {"nodule_uid": uid, "n_readers": n_readers, "native_exact": bool(exact_native),
-            "cached_exact": bool(exact_cached), "cache_vote_counts": counts,
-            "fractional_vote_fraction": fraction}
+    return ({"nodule_uid": uid, "n_readers": n_readers, "native_exact": bool(exact_native),
+             "cached_exact": bool(exact_cached), "cache_vote_counts": counts,
+             "fractional_vote_fraction": fraction}, roi.array)
 
 
 def main():
