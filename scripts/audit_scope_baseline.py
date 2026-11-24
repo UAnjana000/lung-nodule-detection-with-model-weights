@@ -35,6 +35,15 @@ def load_rows(path, digest):
     return by_id
 
 
+def segmenter_summary(ids, centred, shifted):
+    keys = {"centred_dice": "dice", "centred_hd95_mm": "hd95_mm", "centred_diameter_mae_mm": "diameter_abs_mm",
+            "centred_volume_relative_error_pct": "volume_rel_pct"}
+    result = {metric: float(np.mean([centred[uid][source] for uid in ids])) for metric, source in keys.items()}
+    result["shift5_dice"] = float(np.mean([shifted[uid]["dice"] for uid in ids]))
+    result["shift5_dice_drop"] = result["centred_dice"] - result["shift5_dice"]
+    return result
+
+
 def audit(classifier_path, centred_path, shifted_path):
     paths = classifier_path, centred_path, shifted_path
     classifier, centred, shifted = [load_rows(path, digest) for path, digest in zip(paths, PREDICTION_SHAS, strict=True)]
@@ -61,9 +70,7 @@ def audit(classifier_path, centred_path, shifted_path):
         coverage[name] = {"reference_cases": count, "withheld": withheld_count, "shown": count - withheld_count}
     coverage["unresolved"] = {"reference_cases": int((~labelled).sum()), "withheld": int((~labelled & withheld).sum())}
 
-    clean = list(np.flatnonzero(supported))
-    dice = [centred[ids[i]]["dice"] for i in clean]
-    shifted_dice = [shifted[ids[i]]["dice"] for i in clean]
+    supported_ids = [uid for uid, included in zip(ids, supported, strict=True) if included]
     supported_f1 = f1_score(labels[supported], predictions[supported], labels=[1, 2], average="macro", zero_division=0)
     return {
         "study": "archived classifier display-only withholding reference",
@@ -71,13 +78,13 @@ def audit(classifier_path, centred_path, shifted_path):
         "segmenter_weights_sha256": SEGMENTER_SHA,
         "prediction_sha256": dict(zip(("classifier", "centred", "shift5"), PREDICTION_SHAS, strict=True)),
         "original_validation": summarize(logits, solidity, calcium, threshold=CALC_THRESHOLD),
+        "original_segmentation": segmenter_summary(ids, centred, shifted),
         "coverage_by_reference": coverage,
         "known_solid_and_part_solid": {
-            "count": len(clean),
-            "patient_count": len({classifier[ids[i]]["patient_id"] for i in clean}),
+            "count": len(supported_ids),
+            "patient_count": len({classifier[uid]["patient_id"] for uid in supported_ids}),
             "two_class_f1_counting_withheld_as_misses": float(supported_f1),
-            "centred_dice": float(np.mean(dice)),
-            "shift5_dice": float(np.mean(shifted_dice)),
+            **segmenter_summary(supported_ids, centred, shifted),
         },
         "withholding_rule": "withhold the solidity output when the archived top class is ground-glass",
         "withheld_solidity_total": int(withheld.sum()),
