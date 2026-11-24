@@ -122,6 +122,7 @@ def main(argv=None):
     parser.add_argument("--evaluation-normalization", choices=("running", "per_crop"))
     parser.add_argument("--pooled-feature-size", type=int, help="centered layer4 pooling width for a classifier trial")
     parser.add_argument("--focused-loss-size", type=int, help="segmenter experiment with a supplemental centre loss")
+    parser.add_argument("--segmenter-filters", type=int, help="initial filter count for a SegResNet experiment")
     parser.add_argument("--balance-exponent", type=float, help="classifier weighting and sampling exponent")
     parser.add_argument("--learning-rate", type=float)
     args = parser.parse_args(argv)
@@ -173,6 +174,10 @@ def main(argv=None):
         if args.task != "segmenter" or not 0.0 < args.foreground_prior < 1.0:
             raise ValueError("--foreground-prior requires a segmenter probability in (0, 1)")
         cfg["foreground_prior"] = args.foreground_prior
+    if args.segmenter_filters is not None:
+        if args.task != "segmenter" or args.segmenter_filters < 8 or args.segmenter_filters % 8:
+            raise ValueError("segmenter filters must be a positive multiple of its eight GroupNorm groups")
+        cfg["arch_args"]["init_filters"] = args.segmenter_filters
     if args.evaluation_normalization is not None:
         if args.task != "classifier":
             raise ValueError("--evaluation-normalization applies to the classifier")
