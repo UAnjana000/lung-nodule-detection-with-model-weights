@@ -111,6 +111,11 @@ if torch.cuda.is_available():
     print(f"GPU_NAME             {torch.cuda.get_device_name(0)}")
 PY
 
+if [[ "${1:-}" == "--skip-rescue" ]]; then
+  echo "BOOTSTRAP_OK=yes"
+  exit 0
+fi
+
 echo "== GDRIVE PULL SPEED & RESCUE CHECK =="
 t0=$(python3 -c 'import time; print(time.time())')
 rclone copy gdrive:lungscope/rescue/jl_derived_rescue.tar /tmp/ --config "$RCLONE_CFG" --drive-chunk-size 64M
