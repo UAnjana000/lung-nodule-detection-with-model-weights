@@ -203,6 +203,30 @@ def test_candidate_lung_margin_uses_physical_distance() -> None:
         candidate_in_lung(scan, mask, point, margin_mm=float("nan"))
 
 
+def test_detector_box_contact_uses_oriented_voxel_centres() -> None:
+    from lungscope.io.geometry import Scan
+    from lungscope.preprocess.lungmask import candidate_box_contacts_lung, candidate_in_lung
+
+    mask = np.zeros((12, 12, 12), dtype=bool)
+    scan = Scan(mask, (0.8, 1.0, 2.0), (0.0, 0.0, 0.0))
+    detector_affine = np.eye(4)
+    mask[2, 4, 10] = True  # LPS (8, 4, 4), four mm from the box centre.
+    box = [0.0, 3.0, 3.0, 8.0, 5.0, 5.0]
+    assert not candidate_in_lung(scan, mask, (4.0, 4.0, 4.0), margin_mm=3.0)
+    assert candidate_box_contacts_lung(scan, mask, box, detector_affine)
+    assert not candidate_box_contacts_lung(scan, mask, [-30.0, 3.0, 3.0, 8.0, 5.0, 5.0], detector_affine)
+
+    mask[:] = False
+    # The latter lung voxel lies in the enclosing AABB, beyond the oriented box face.
+    rotation = np.sqrt(0.5)
+    detector_affine[:2, :2] = [[rotation, -rotation], [rotation, rotation]]
+    rotated = [2.0, 2.0, 2.0, 4.0, 4.0, 5.0]
+    mask[2, 5, 1] = True
+    assert not candidate_box_contacts_lung(scan, mask, rotated, detector_affine)
+    mask[2, 4, 0] = True
+    assert candidate_box_contacts_lung(scan, mask, rotated, detector_affine)
+
+
 def test_describe_location_puts_each_phantom_sphere_on_the_right_side(
     phantom, spheres
 ) -> None:

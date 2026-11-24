@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import numpy as np
 from dataclasses import dataclass
+from itertools import product
 
 from lungscope.config import get_config
 
@@ -57,6 +58,29 @@ def candidate_in_lung(scan, mask: np.ndarray, centre_xyz, *, margin_mm: float = 
     region = tuple(slice(start, stop) for start, stop in zip(lower, upper))
     offsets_mm = (np.argwhere(mask[region]) + lower - voxel) @ linear.T
     return bool((np.square(offsets_mm).sum(axis=1) <= margin_mm ** 2).any())
+
+
+def candidate_box_contacts_lung(scan, mask: np.ndarray, box_voxel_xyz, box_lps_affine) -> bool:
+    """Find lung voxel centres in the detector's oriented box, with its centre inside the scan."""
+    bounds = np.asarray(box_voxel_xyz, dtype=np.float64).reshape(2, 3)
+    if not np.isfinite(bounds).all() or np.any(bounds[0] >= bounds[1]):
+        return False
+    to_native = np.linalg.solve(scan.affine, np.asarray(box_lps_affine, dtype=np.float64))
+    native_linear, native_offset = to_native[:3, :3], to_native[:3, 3]
+    native_centre = np.rint(native_linear @ bounds.mean(axis=0) + native_offset).astype(int)
+    shape = np.asarray(mask.shape)
+    if ((native_centre < 0) | (native_centre >= shape)).any():
+        return False
+
+    corners = np.asarray(list(product(*bounds.T))) @ native_linear.T + native_offset
+    lo = np.maximum(np.floor(corners.min(axis=0)).astype(int), 0)
+    hi = np.minimum(np.ceil(corners.max(axis=0)).astype(int) + 1, shape)
+    region = tuple(slice(start, stop) for start, stop in zip(lo, hi))
+    full_indices = np.argwhere(mask[region]) + lo
+    from_native = np.linalg.inv(to_native)
+    detector_points = full_indices @ from_native[:3, :3].T + from_native[:3, 3]
+    inside = (detector_points >= bounds[0] - 1e-8) & (detector_points <= bounds[1] + 1e-8)
+    return bool(inside.all(axis=1).any())
 
 
 def lung_mask(scan, *, config=None) -> np.ndarray:

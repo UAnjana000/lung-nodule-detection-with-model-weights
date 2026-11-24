@@ -783,7 +783,7 @@ def train(
     }
 
 
-def _prediction_centres(detections, affine, series_uid: str) -> list[dict]:
+def _prediction_centres(detections, affine, series_uid: str, *, include_boxes: bool = False) -> list[dict]:
     """MONAI boxes are ``(x1, y1, z1, x2, y2, z2)`` in the image voxel grid."""
     if not detections:
         return []
@@ -794,17 +794,18 @@ def _prediction_centres(detections, affine, series_uid: str) -> list[dict]:
         scores = scores.detach().cpu().numpy()
     else:
         scores = np.ones(len(boxes), dtype=np.float64)
+    if include_boxes:
+        detector_to_lps = np.asarray(affine, dtype=np.float64).copy()
+        detector_to_lps[:2] *= -1
+        box_affine = detector_to_lps.tolist()
     rows = []
     for box, score in zip(boxes, scores):
         centre = (np.asarray(box[:3], dtype=np.float64) + np.asarray(box[3:6], dtype=np.float64)) / 2.0
         lps = ras_point_to_lps(voxel_xyz_to_ras_mm(centre, affine))
-        rows.append(
-            {
-                "series_uid": series_uid,
-                "score": float(score),
-                "center_xyz": [float(v) for v in lps],
-            }
-        )
+        row = {"series_uid": series_uid, "score": float(score), "center_xyz": [float(v) for v in lps]}
+        if include_boxes:
+            row.update(box_voxel_xyz=box.tolist(), box_lps_affine=box_affine)
+        rows.append(row)
     return rows
 
 

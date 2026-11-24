@@ -19,6 +19,7 @@ from lungscope.measure.geometry import _largest_component, measure_nodule
 from lungscope.models.classifier import split_outputs
 from lungscope.preprocess.lungmask import (
     LungMaskParameters,
+    candidate_box_contacts_lung,
     candidate_in_lung,
     describe_location,
     lung_mask,
@@ -109,7 +110,9 @@ class Pipeline:
         with torch.inference_mode():
             predictions = self.models["detector"](inputs, use_inferer=True)
         threshold = float(entry.get("thresholds", {}).get("score", 0.02))
-        return [row for row in _prediction_centres(predictions, image.affine, scan.series_uid)
+        rows = _prediction_centres(predictions, image.affine, scan.series_uid,
+                                   include_boxes=pre.get("lung_candidate_box_contact", False))
+        return [row for row in rows
                 if row["score"] >= threshold]
 
     def analyze_scan(self, path, out_dir, progress=None) -> Result:
@@ -127,11 +130,17 @@ class Pipeline:
             preprocessing = self.entries["detector"]["preprocessing"]
             parameters = LungMaskParameters(**preprocessing.get("lung_mask", {}))
             margin = float(preprocessing.get("lung_candidate_margin_mm", 0.0))
+            box_contact = preprocessing.get("lung_candidate_box_contact", False)
             lungs = lung_mask(scan, config=parameters)
             sides = split_sides(lungs, scan=scan)
             for candidate in sorted(candidates, key=lambda value: value["score"], reverse=True):
                 centre = candidate["center_xyz"]
-                if not candidate_in_lung(scan, lungs, centre, margin_mm=margin):
+                retained = candidate_in_lung(scan, lungs, centre, margin_mm=margin)
+                if box_contact and not retained:
+                    retained = candidate_box_contacts_lung(
+                        scan, lungs, candidate["box_voxel_xyz"], candidate["box_lps_affine"],
+                    )
+                if not retained:
                     continue
                 nodule_id = len(nodules) + 1
                 report(f"Analyzing nodule {nodule_id}")

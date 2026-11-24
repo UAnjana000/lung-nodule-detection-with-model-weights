@@ -406,3 +406,16 @@ def test_reduced_overfit_train_and_inference_run_the_production_prep(tmp_path: P
     assert np.isfinite(trained["loss"])
     assert np.isfinite(trained["classification"])
     assert np.isfinite(trained["box_regression"])
+def test_retained_detector_box_uses_the_same_lps_mapping_as_its_centre():
+    import numpy as np
+    import torch
+    from lungscope.train.detector import _prediction_centres
+
+    affine = np.array([[0, -1.5, 0, 20], [0.5, 0, 0, 40], [0, 0, 2, -12], [0, 0, 0, 1]], dtype=float)
+    detections = [{"boxes": torch.tensor([[1, 2, 3, 7, 6, 5]]), "labels_scores": torch.tensor([0.75])}]
+    original = _prediction_centres(detections, affine, "series")[0]
+    with_box = _prediction_centres(detections, affine, "series", include_boxes=True)[0]
+    assert {key: with_box[key] for key in original} == original
+    assert set(original) == {"series_uid", "center_xyz", "score"}
+    centre_h = np.array([4, 4, 4, 1])
+    assert np.allclose((np.asarray(with_box["box_lps_affine"]) @ centre_h)[:3], with_box["center_xyz"])
