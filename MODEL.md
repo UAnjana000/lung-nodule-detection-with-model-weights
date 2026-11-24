@@ -5,7 +5,7 @@ Live session memory. Read this before touching code. Keep under 300 lines; appen
 ## Status
 
 - Current steps: **10 segmenter qualification and 13 validation preparation**. Steps 09, 11 and 12 have local pass tags.
-- State: **The detector and classifier have qualified registered weights. The segmenter passed overfit and both phantom diameter limits. Its best verified validation Dice is 0.619391 against the 0.70 release floor.**
+- State: **The detector and classifier have qualified registered weights. The segmenter passed overfit and both phantom diameter limits. The retained experimental segmenter scores 0.619391 validation Dice and the latest Colab checkpoint scored 0.620503 with higher volume error. The 0.70 release floor remains open.**
 - Shared Steps 09–16 ceiling at this goal's start: **84.77 Colab units** on **2026-11-22 00:43 IST**, **0** assignments and **0.00/hr**. The previous 7.91-unit spend was historical. The earlier Step 09 cap and floor are superseded.
 
 ## Resume here (2026-11-22 goal)

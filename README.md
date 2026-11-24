@@ -15,6 +15,10 @@ previously lived. `ENVIRONMENT.md` records the workstation and current Colab env
 
 ## Run locally
 
+The approved synthetic preview is running at `http://localhost:8000/?demo=1`. The detector and
+classifier have registered weights. A release segmenter is required for the full three-model local
+server. See `MODEL.md` and `docs/EVALUATION.md` for qualification and experimental results.
+
 Use Python 3.10–3.13 and Git LFS. The Windows CPU path uses PyTorch 2.15.0, TorchVision
 0.29.2 and MONAI 1.6.1. Run from the repository root in PowerShell.
 
@@ -28,8 +32,7 @@ $env:PYTHONPATH = (Resolve-Path src).Path
 & $lungscopePython -m uvicorn backend.app:create_app --factory --host 127.0.0.1 --port 8000 --no-access-log
 ```
 
-The launch command assumes a PyTorch build is already installed in the environment. A CUDA build
-can be used for inference when the GPU has at least 12 GiB. The archived detector's full-size
+A CUDA build can be used for inference when the GPU has at least 12 GiB. The archived detector's full-size
 sliding-window inference used about 10.1 GiB on the phantom. The app selects CPU on smaller
 devices, and available RAM affects the maximum practical scan size.
 
@@ -49,9 +52,8 @@ self-contained page with `python -m http.server 8016 --bind 127.0.0.1 --director
 and open `http://127.0.0.1:8016/?demo=1`. Once loaded, the demo works with that server stopped.
 
 The validated detector is registered as `epoch03-val151-20261122` and the validated classifier as
-`teacher59-epoch03-val412-20261122`. The segmenter release gate is open. The approved synthetic
-preview is at `http://localhost:8000/?demo=1`.
-The experimental validation case on port 8001 uses candidate weights identified in
+`teacher59-epoch03-val412-20261122`. The experimental inference service on port 8001 was stopped
+when the user moved heavy workloads to Colab. Its results and weight provenance are in
 `docs/EVALUATION.md`.
 
 Uploads, per-scan results and PNG source volumes are stored in `storage/scans/` by default.
