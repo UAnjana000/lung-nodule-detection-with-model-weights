@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
 import json
+import re
 import time
 
 import numpy as np
@@ -63,7 +65,27 @@ def publish_verified(path):
     print(f"DETECTOR_BOX_PUBLISHED {path.name} {info['Size']} {digest}", flush=True)
 
 
+def restore_checkpoint(path, existing, requested):
+    if requested is not None:
+        evaluation_id, digest = requested
+        if path.name != f"predictions-{evaluation_id}.json":
+            raise ValueError("detector evaluator identity differs from the required continuation")
+        if path.name not in existing:
+            raise FileNotFoundError("the required detector prediction archive is missing from Drive")
+        verified_download(f"{OUTPUT}/{path.name}", path, digest)
+    elif path.name in existing:
+        remote = f"{OUTPUT}/{path.name}"
+        receipt = json.loads(_rclone("lsjson", remote, "--stat", "--hash", "--hash-type", "SHA-256").stdout)
+        verified_download(remote, path, receipt["Hashes"]["sha256"])
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--resume", nargs=2, metavar=("EVALUATION_ID", "ARCHIVE_SHA256"),
+                        help="require the exact partial archive before running inference")
+    args = parser.parse_args()
+    if args.resume and any(not re.fullmatch(r"[0-9a-f]{64}", item) for item in args.resume):
+        parser.error("resume requires a lowercase evaluation ID and archive SHA-256")
     start = time.monotonic()
     if not torch.cuda.is_available() or torch.cuda.mem_get_info()[0] < 12 * 1024**3:
         raise RuntimeError("12 GiB of free GPU memory is required for the detector comparison")
@@ -98,10 +120,7 @@ def main():
     existing = set(_rclone("lsf", OUTPUT, "--files-only", check=False).stdout.splitlines())
 
     def restore_predictions(path):
-        if path.name in existing:
-            remote = f"{OUTPUT}/{path.name}"
-            receipt = json.loads(_rclone("lsjson", remote, "--stat", "--hash", "--hash-type", "SHA-256").stdout)
-            verified_download(remote, path, receipt["Hashes"]["sha256"])
+        restore_checkpoint(path, existing, args.resume)
 
     checks = {}
     def validate_prediction(uid, found):
