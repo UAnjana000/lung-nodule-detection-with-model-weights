@@ -69,6 +69,26 @@ def reader_reference(rows):
             for row in rows}
 
 
+def paired_reader_delta(first, second):
+    """Paired change in the audit's patient-mean model-to-reader Dice."""
+    second_by_uid = {row["nodule_uid"]: row for row in second}
+    patients = {}
+    for row in first:
+        scores = row["model_to_reader"]
+        if not scores:
+            continue
+        successor = second_by_uid[row["nodule_uid"]]["model_to_reader"]
+        differences = [right["dice"] - left["dice"] for left, right in zip(scores, successor, strict=True)]
+        patients.setdefault(row["patient_id"], []).append(float(np.mean(differences)))
+    changes = np.asarray([np.mean(patients[key]) for key in sorted(patients)])
+    if not len(changes):
+        return {"patients": 0, "delta": None, "delta_ci95": None}
+    rng = np.random.default_rng(17)
+    sampled = rng.choice(changes, size=(2000, len(changes)), replace=True).mean(axis=1)
+    return {"patients": len(changes), "delta": float(changes.mean()),
+            "delta_ci95": np.quantile(sampled, (0.025, 0.975)).tolist()}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--split-directory", type=Path, default=Path("splits/step10-reader-expanded-v1"))
@@ -147,6 +167,10 @@ def main():
         left, right = [args.out / arms[name]["center_file"] for name in (first, second)]
         comparison = compare("segmenter", left, right)
         comparison["shift5_dice_delta"] = arms[second]["shift5_dice"] - arms[first]["shift5_dice"]
+        if {first, second} <= arm_agreement.keys():
+            first_cases, second_cases = staged[first][2], staged[second][2]
+            comparison["paired_model_to_reader"] = {kind: paired_reader_delta(first_cases[kind], second_cases[kind])
+                                                     for kind in ("center", "shift5")}
         results["paired"][f"{second}_minus_{first}"] = comparison
     report = args.out / "reader-study-paired.json"
     report.write_text(json.dumps(results, indent=2, allow_nan=False) + "\n", encoding="utf-8")
