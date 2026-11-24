@@ -54,9 +54,10 @@ def reader_bits(case, record):
     if (case["uid"], case["patient"]) != (record["nodule_uid"], record["patient_id"]):
         raise ValueError("reader-mask identity differs from CT crop")
     array = np.zeros(case["mask"].shape, dtype=np.uint8)
+    array.ravel()[record["positions"]] = record["annotation_bits"]
+    if not np.array_equal(CARDINALITY[array] * 2 >= len(record["reader_annotation_ids"]), case["mask"]):
+        raise ValueError("individual annotations do not reproduce the original binary reference")
     array.ravel()[record["positions"]] = record["bits"]
-    if not np.array_equal(CARDINALITY[array] * 2 >= record["n_readers"], case["mask"]):
-        raise ValueError("individual reader masks do not reproduce the binary reference")
     return array
 
 
@@ -113,9 +114,9 @@ def overlap(one, two):
 
 def agreement(pred, packed, record):
     readers = [(packed & (1 << i)) != 0 for i in range(record["n_readers"])]
-    observed = [(uid, mask) for uid, mask in zip(record["reader_annotation_ids"], readers, strict=True) if mask.any()]
-    model_scores = [{"reader_annotation_id": uid, "dice": overlap(pred, mask)} for uid, mask in observed]
-    reader_scores = [{"reader_annotation_ids": [first_id, second_id], "dice": overlap(first, second)}
+    observed = [(session, mask) for session, mask in zip(record["reader_sessions"], readers, strict=True) if mask.any()]
+    model_scores = [{"reader_session": uid, "dice": overlap(pred, mask)} for uid, mask in observed]
+    reader_scores = [{"reader_sessions": [first_id, second_id], "dice": overlap(first, second)}
                      for i, (first_id, first) in enumerate(observed) for second_id, second in observed[i + 1:]]
     hard, tied = majority_targets(packed, record["n_readers"])
     return {"model_to_reader": model_scores, "reader_to_reader": reader_scores,

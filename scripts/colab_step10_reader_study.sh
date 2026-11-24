@@ -25,7 +25,7 @@ if [[ "$mode" == prepare ]]; then
   exit
 fi
 
-remote=gdrive:lungscope/runs/segmenter/step10-reader-study-v1
+remote=gdrive:lungscope/runs/segmenter/step10-reader-study-v1/xml-reader-v2
 copy_verified() {
   local src=$1 dest=$2 sha=$3
   rclone copyto "$src" "$dest" --checksum --retries 2 --contimeout 15s --timeout 45s

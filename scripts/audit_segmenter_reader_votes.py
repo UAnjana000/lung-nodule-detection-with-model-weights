@@ -80,7 +80,7 @@ def reconstruct_votes(native, cached, row, scans, annotations, *, individual: bo
                   cache_spacing, is_mask=True)
     roi_votes = roi.array
     if individual:
-        cardinality = np.asarray([index.bit_count() for index in range(16)], dtype=np.uint8)
+        cardinality = np.asarray([index.bit_count() for index in range(256)], dtype=np.uint8)
         roi_votes = cardinality[roi.array]
     exact_cached = np.allclose(roi.origin_xyz, cache_origin, rtol=0, atol=1e-8) and np.array_equal(
         roi_votes >= minimum_votes, hard_cached,

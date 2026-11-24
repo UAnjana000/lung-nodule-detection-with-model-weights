@@ -23,10 +23,13 @@ from lungscope.train.nodule_data import nodule_records
 from lungscope.train.reader_votes import load_vote_archive
 
 
-OUTPUT = "gdrive:lungscope/runs/segmenter/step10-reader-study-v1"
-CARDINALITY = np.asarray([i.bit_count() for i in range(16)], dtype=np.uint8)
+STUDY_ROOT = "gdrive:lungscope/runs/segmenter/step10-reader-study-v1"
+OUTPUT = f"{STUDY_ROOT}/xml-reader-v2"
+CARDINALITY = np.asarray([i.bit_count() for i in range(256)], dtype=np.uint8)
 DATABASE_SHA = "995989985bb17106808c40572ccac2ce0b6434b91283d4f773cdb967d47443cb"
 TABLE_SHA = "f2872e363f58446a1f6751b292709f4ba3728137bc0d12938616ab9fdbb57ba9"
+SESSION_MAP_SHA = "d46388841b343208c87a7ed96c39bb945dff3f1129068285380e6fa01f1b4bb7"
+PREVIOUS_FIRST_PART_SHA = "b5ee858ae812a41b7a7937aae3c7b8a4c5140e92ab7ad7901ff3a5196cb35e5c"
 
 
 def publish(path):
@@ -41,21 +44,25 @@ def publish(path):
 
 
 def write_masks(path, records, identity, *, individual):
-    positions, value_vectors, reader_counts, metadata = [], [], [], []
+    positions, value_vectors, raw_vectors, reader_counts, reference_counts, metadata = [], [], [], [], [], []
     for record in records.values():
-        reader_counts.append(len(record["reader_annotation_ids"]))
-        keep = individual or reader_counts[-1] > 1
-        positions.append(record["positions"] if keep else np.empty(0, dtype=np.int32))
-        value_vectors.append(record["bits"] if keep else np.empty(0, dtype=np.uint8))
-        metadata.append({k: v for k, v in record.items() if k not in {"positions", "bits"}})
+        reader_counts.append(record["n_readers"])
+        reference_counts.append(len(record["reader_annotation_ids"]))
+        positions.append(record["positions"])
+        value_vectors.append(record["bits"])
+        raw_vectors.append(record["annotation_bits"])
+        metadata.append({k: v for k, v in record.items() if k not in {"positions", "bits", "annotation_bits"}})
     bits = np.concatenate(value_vectors).astype(np.uint8)
+    raw_bits = np.concatenate(raw_vectors).astype(np.uint8)
     arrays = {"nodule_uids": np.asarray(list(records)), "reader_counts": np.asarray(reader_counts, dtype=np.uint8),
               "offsets": np.asarray([0, *np.cumsum([len(x) for x in positions])], dtype=np.int64),
               "indices": np.concatenate(positions).astype(np.int32), "votes": CARDINALITY[bits],
+              "reference_counts": np.asarray(reference_counts, dtype=np.uint8), "reference_votes": CARDINALITY[raw_bits],
               "identity": np.asarray(json.dumps(identity, sort_keys=True)),
               "metadata": np.asarray(json.dumps(metadata, allow_nan=False))}
     if individual:
         arrays["reader_bits"] = bits
+        arrays["annotation_bits"] = raw_bits
     np.savez_compressed(path, **arrays)
 
 
@@ -67,20 +74,35 @@ def load_masks(path):
         offsets = archive["offsets"]
         positions = archive["indices"]
         bits = archive["reader_bits"]
+        annotation_bits = archive["annotation_bits"] if "annotation_bits" in archive else bits
         identity = json.loads(archive["identity"].item())
     if (len(ids) != len(meta) or len(set(ids)) != len(ids) or len(offsets) != len(ids) + 1
-        or offsets[0] != 0 or offsets[-1] != len(positions) or len(bits) != len(positions)
+        or offsets[0] != 0 or offsets[-1] != len(positions) or len(bits) != len(positions) or len(annotation_bits) != len(bits)
         or np.any(offsets[1:] < offsets[:-1]) or np.any((positions < 0) | (positions >= 128**3))):
         raise ValueError("invalid individual reader-mask inventory")
     records = {}
     for i, (uid, row) in enumerate(zip(ids, meta, strict=True)):
         interval = slice(offsets[i], offsets[i + 1])
         values = bits[interval]
-        if (uid != row["nodule_uid"] or not 1 <= len(row["reader_annotation_ids"]) <= 4
-            or np.any((values == 0) | (values >= 2**len(row["reader_annotation_ids"])))):
+        raw_values = annotation_bits[interval]
+        count = len(row["reader_annotation_ids"])
+        if (uid != row["nodule_uid"] or not 1 <= row["n_readers"] <= count <= 8
+            or np.any((values == 0) | (values.astype(np.uint16) >= 2**row["n_readers"]))
+            or np.any((raw_values == 0) | (raw_values.astype(np.uint16) >= 2**count))):
             raise ValueError(f"invalid individual reader masks for {uid}")
-        records[uid] = {**row, "positions": positions[interval], "bits": values}
+        records[uid] = {**row, "positions": positions[interval], "bits": values, "annotation_bits": raw_values}
     return identity, records
+
+
+def group_reader_masks(record, annotation_sessions):
+    sessions = [annotation_sessions[str(i)] for i in record["reader_annotation_ids"]]
+    distinct = sorted(set(sessions))
+    raw = record["annotation_bits"]
+    grouped = np.zeros_like(raw, dtype=np.uint8)
+    for index, session in enumerate(sessions):
+        grouped |= ((raw & (1 << index)) != 0).astype(np.uint8) << distinct.index(session)
+    return {**record, "n_readers": len(distinct), "reader_sessions": distinct,
+            "annotation_reader_sessions": sessions, "bits": grouped}
 
 
 def main():
@@ -103,12 +125,19 @@ def main():
     if len(rows) != len(by_uid) or any(row["patient_id"] != by_uid[row["nodule_uid"]]["patient_id"] for row in rows):
         raise ValueError("reader study inventory has an unexpected patient")
     scans, annotations = load_annotations(database, scan_ids=tuple(row["scan_id"] for row in rows))
-    identity = {"study": "step10-reader-expanded-v1", "table_sha256": TABLE_SHA, "native_masks_sha256": RESCUE_SHA,
-                "pylidc_sha256": DATABASE_SHA, "source_sha256": sha256_file(Path(__file__)),
-                "reconstruction_sha256": sha256_file(Path(__file__).with_name("audit_segmenter_reader_votes.py")),
-                "split_sha256": {name: sha256_file(variant / f"{name}.csv") for name in ("train", "val")}}
     work = settings.runs_dir / "step10-reader-study-v1"
     work.mkdir(parents=True, exist_ok=True)
+    mapping = work / "reader-session-map.json"
+    verified_download(f"{STUDY_ROOT}/{mapping.name}", mapping, SESSION_MAP_SHA)
+    session_receipt = json.loads(mapping.read_bytes())
+    sessions = session_receipt["sessions"]
+    if session_receipt["unmatched"] or any(str(a.annotation_id) not in sessions for group in annotations.values() for a in group):
+        raise ValueError("the verified XML map is missing an eligible reader annotation")
+    identity = {"study": "step10-reader-expanded-v1", "table_sha256": TABLE_SHA, "native_masks_sha256": RESCUE_SHA,
+                "pylidc_sha256": DATABASE_SHA, "xml_reader_sessions_sha256": SESSION_MAP_SHA,
+                "source_sha256": sha256_file(Path(__file__)),
+                "reconstruction_sha256": sha256_file(Path(__file__).with_name("audit_segmenter_reader_votes.py")),
+                "split_sha256": {name: sha256_file(variant / f"{name}.csv") for name in ("train", "val")}}
     existing = set(_rclone("lsf", OUTPUT, "--files-only", check=False).stdout.splitlines())
     all_masks, clusters, part_digests = {}, {}, {}
     native = work / "native-mask.npz"
@@ -124,6 +153,17 @@ def main():
                 found_identity, records = load_masks(part)
                 if found_identity != identity or list(records) != [r["nodule_uid"] for r in block]:
                     raise ValueError("existing individual masks refer to a different cohort")
+            elif offset == 0:
+                previous = work / "verified-first-part-v1.npz"
+                verified_download(f"{STUDY_ROOT}/individual-0000.npz", previous, PREVIOUS_FIRST_PART_SHA)
+                _, recorded = load_masks(previous)
+                if list(recorded) != [r["nodule_uid"] for r in block] or any(
+                    not r["native_exact"] or not r["cached_exact"] for r in recorded.values()
+                ):
+                    raise ValueError("the previous raw contour part does not match the cohort")
+                records = {uid: group_reader_masks(record, sessions) for uid, record in recorded.items()}
+                write_masks(part, records, identity, individual=True)
+                part_digests[part.name] = publish(part)
             else:
                 records = {}
                 for row in block:
@@ -137,8 +177,9 @@ def main():
                         raise ValueError(f"reader masks changed the original consensus for {uid}")
                     flat = packed.ravel()
                     positions = np.flatnonzero(flat)
-                    records[uid] = {**receipt, "source_split": row["source_split"], "patient_id": row["patient_id"],
-                                    "positions": positions, "bits": flat[positions]}
+                    record = {**receipt, "source_split": row["source_split"], "patient_id": row["patient_id"],
+                              "positions": positions, "annotation_bits": flat[positions]}
+                    records[uid] = group_reader_masks(record, sessions)
                 write_masks(part, records, identity, individual=True)
                 part_digests[part.name] = publish(part)
             all_masks.update(records)
@@ -157,6 +198,7 @@ def main():
         artifacts[destination.name] = publish(destination)
     receipt = {**identity, "parts_sha256": part_digests, "artifacts_sha256": artifacts,
                "valid_crops": len(all_masks), "retained_reader_masks": sum(r["n_readers"] for r in all_masks.values()),
+               "retained_annotation_masks": sum(len(r["reader_annotation_ids"]) for r in all_masks.values()),
                "elapsed_seconds": time.monotonic() - started}
     report = work / "reader-study-targets.json"
     report.write_text(json.dumps(receipt, indent=2, allow_nan=False) + "\n", encoding="utf-8")

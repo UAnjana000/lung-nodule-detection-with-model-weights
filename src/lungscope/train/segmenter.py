@@ -214,7 +214,9 @@ def train(
             )
             if vote_count > 1:
                 image, supervision = transform(image, supervision, epoch, draw, keep_mask_values=True)
-                mask = supervision >= (vote_count + 1) // 2
+                packed = supervision.astype(np.uint8)
+                mask = (packed & 1) != 0
+                supervision = packed >> 1
             else:
                 image, mask = transform(image, supervision, epoch, draw)
             inputs = torch.as_tensor(window_unit(image, *window), device=device)[None, None]
