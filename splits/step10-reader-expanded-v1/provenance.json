@@ -1,0 +1,65 @@
+{
+  "version": "step10-reader-expanded-v1",
+  "seed": 317,
+  "transfer_count": 30,
+  "original_sha256_lf": {
+    "train": "322914216413ea7db692b31a3390c75a43d18b0f682e054d2fc86177c1cb8586",
+    "val": "df379e5e264f4d36611cc57d3cf16c2f48b67baf5ced0d1cc3a8005679fe0f21"
+  },
+  "experimental_sha256_lf": {
+    "train": "e22e9092358412f62e1316ea35b963ba9f17599c66fc14d9f1df692f0bf5c975",
+    "val": "eb47965be3f4c034d984820ac166756080b318a09d606989ede11b20a5edab9b"
+  },
+  "original": {
+    "train": {
+      "patients": 706,
+      "annotations": 1976
+    },
+    "validation": {
+      "patients": 152,
+      "annotations": 413
+    }
+  },
+  "experimental": {
+    "train": {
+      "patients": 736,
+      "annotations": 2059
+    },
+    "validation": {
+      "patients": 122,
+      "annotations": 330
+    }
+  },
+  "moved_patients": [
+    "LIDC-IDRI-0046",
+    "LIDC-IDRI-0051",
+    "LIDC-IDRI-0129",
+    "LIDC-IDRI-0146",
+    "LIDC-IDRI-0210",
+    "LIDC-IDRI-0234",
+    "LIDC-IDRI-0235",
+    "LIDC-IDRI-0357",
+    "LIDC-IDRI-0376",
+    "LIDC-IDRI-0388",
+    "LIDC-IDRI-0412",
+    "LIDC-IDRI-0501",
+    "LIDC-IDRI-0552",
+    "LIDC-IDRI-0571",
+    "LIDC-IDRI-0591",
+    "LIDC-IDRI-0610",
+    "LIDC-IDRI-0638",
+    "LIDC-IDRI-0682",
+    "LIDC-IDRI-0771",
+    "LIDC-IDRI-0797",
+    "LIDC-IDRI-0803",
+    "LIDC-IDRI-0823",
+    "LIDC-IDRI-0853",
+    "LIDC-IDRI-0857",
+    "LIDC-IDRI-0879",
+    "LIDC-IDRI-0895",
+    "LIDC-IDRI-0921",
+    "LIDC-IDRI-0934",
+    "LIDC-IDRI-0944",
+    "LIDC-IDRI-0987"
+  ]
+}

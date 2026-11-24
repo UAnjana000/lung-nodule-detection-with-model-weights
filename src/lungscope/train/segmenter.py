@@ -68,6 +68,7 @@ def train(
     cfg: dict, *, resume: bool = False, tiny: bool = False, recipe: str | None = None,
     use_offline_aug: bool = False, stop_after_epoch: int | None = None,
     initial_checkpoint: Path | None = None, reader_votes: Path | None = None,
+    split_directory: Path | None = None,
 ) -> dict:
     cfg = {**cfg, "recipe": recipe or cfg.get("recipe", "mix"),
            "use_offline_aug": use_offline_aug or bool(cfg.get("use_offline_aug", False))}
@@ -94,8 +95,15 @@ def train(
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
     amp = bool(cfg.get("amp", True)) and device.type == "cuda"
     scaler = torch.amp.GradScaler(device.type, enabled=amp)
-    records = nodule_records("train", offline=cfg["use_offline_aug"])
     overfit = bool(cfg.get("overfit", False))
+    if split_directory is not None:
+        if overfit:
+            raise ValueError("the expanded split applies to full segmenter training")
+        split_hashes = {name: sha256_file(split_directory / f"{name}.csv") for name in ("train", "val")}
+        if cfg.get("experimental_split_sha256", split_hashes) != split_hashes:
+            raise ValueError("experimental split differs from the training configuration")
+        cfg["experimental_split_sha256"] = split_hashes
+    records = nodule_records("train", offline=cfg["use_offline_aug"], split_directory=split_directory)
     vote_weight = float(cfg.get("reader_vote_loss_weight", 0.0))
     if reader_votes is not None and (cfg["use_offline_aug"] or overfit or not 0 < vote_weight <= 1):
         raise ValueError("reader votes require original training crops and a loss weight in (0, 1]")
@@ -112,7 +120,7 @@ def train(
         if cfg["use_offline_aug"] or cfg["recipe"] != "none" or len(records) < 8:
             raise ValueError("segmenter overfit needs eight or more original, unaugmented training cases")
         records = [records[index] for index in np.random.default_rng(seed).choice(len(records), 8, replace=False)]
-    validation = records if overfit else nodule_records("val")
+    validation = records if overfit else nodule_records("val", split_directory=split_directory)
     transform = OnlineNoduleTransform(
         "segmenter", cfg["recipe"], seed, translation_max_vox=cfg.get("online_translation_max_vox"),
     )
@@ -152,7 +160,10 @@ def train(
     interval = int(cfg.get("validate_every", 1))
     patience = int(cfg.get("patience", epochs))
     end = min(epochs, stop_after_epoch) if stop_after_epoch is not None else epochs
-    if not 0 < updates <= len(records) or min(interval, patience, epochs) < 1:
+    cover_train = bool(cfg.get("cover_all_train", False))
+    if cover_train and (updates < len(records) or cfg["use_offline_aug"] or overfit):
+        raise ValueError("full coverage needs enough updates for every original training crop")
+    if updates < 1 or (not cover_train and updates > len(records)) or min(interval, patience, epochs) < 1:
         raise ValueError("invalid segmenter epoch, evaluation or update budget")
     original_fraction = cfg.get("original_crop_fraction")
     if original_fraction is not None:
@@ -177,6 +188,12 @@ def train(
         skipped = 0
         order = rng.permutation(len(records))
         indices = order[:updates]
+        if cover_train and updates > len(records):
+            extra_count = updates - len(records)
+            extras = np.random.default_rng([seed, epoch, 2]).choice(
+                len(records), size=extra_count, replace=extra_count > len(records),
+            )
+            indices = np.concatenate((indices, extras))
         if original_fraction is not None:
             indices = _sample_crop_mix(order, original, original_count=original_count, crop_count=updates)
         vote_updates = 0
@@ -241,6 +258,8 @@ def train(
             metrics["near_jitter_attempts"] = int(near_draws.sum())
         if vote_records:
             metrics["reader_vote_attempts"] = vote_updates
+        if cover_train:
+            metrics.update(distinct_training_crops=len(records), repeated_training_crops=updates - len(records))
         score = None
         if epoch % interval == 0 or epoch == epochs:
             val = evaluate_segmenter(

@@ -34,7 +34,7 @@ def _serializable(value):
     return value
 
 
-def record_execution_source(directory: Path, config_path: Path, remote: str) -> dict:
+def record_execution_source(directory: Path, config_path: Path, remote: str, split_directory: Path | None = None) -> dict:
     """Preserve the actual source and dependency identity of each execution."""
     settings = get_settings()
     root = settings.repo_root
@@ -51,7 +51,8 @@ def record_execution_source(directory: Path, config_path: Path, remote: str) -> 
         "python": platform.python_version(),
         "packages": {name: version(name) for name in ("torch", "monai", "numpy", "scipy", "scikit-learn")},
         "configuration_sha256": sha256_file(config_path),
-        "cohort_sha256": {split: sha256_file(settings.splits_dir / f"{split}.csv") for split in ("train", "val")},
+        "cohort_sha256": {split: sha256_file((split_directory or settings.splits_dir) / f"{split}.csv")
+                          for split in ("train", "val")},
     }
     receipt = directory / f"execution-source-{digest_object(source)}.json"
     receipt.write_text(json.dumps(source, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -59,13 +60,13 @@ def record_execution_source(directory: Path, config_path: Path, remote: str) -> 
     return {"file": receipt.name, "sha256": sha256_file(receipt)}
 
 
-def evaluate_best(task, config, checkpoint):
+def evaluate_best(task, config, checkpoint, *, split_directory=None):
     device = training_device(config)
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     if task == "segmenter":
         model = build_segmenter(config["arch_args"]).to(device)
         model.load_state_dict(state["state_dict"], strict=True)
-        rows = nodule_records("val")
+        rows = nodule_records("val", split_directory=split_directory)
         start = time.perf_counter()
         options = {"input_size": config["input_size"], "window": config["window"]}
         normal = evaluate_segmenter(
@@ -124,6 +125,9 @@ def main(argv=None):
     parser.add_argument("--focused-loss-size", type=int, help="segmenter experiment with a supplemental centre loss")
     parser.add_argument("--reader-votes", nargs=2, metavar=("TARGETS", "SHA256"),
                         help="add disagreement supervision to a full segmenter experiment")
+    parser.add_argument("--split-directory", type=Path, help="versioned patient split for the full segmenter experiment")
+    parser.add_argument("--cover-all-training", action="store_true",
+                        help="use each original train crop before filling the matched update budget")
     parser.add_argument("--segmenter-filters", type=int, help="initial filter count for a SegResNet experiment")
     parser.add_argument("--balance-exponent", type=float, help="classifier weighting and sampling exponent")
     parser.add_argument("--learning-rate", type=float)
@@ -229,6 +233,16 @@ def main(argv=None):
             raise ValueError("reader-vote archive does not match its SHA-256")
         cfg.update(reader_votes_sha256=digest, reader_vote_loss_weight=0.10)
         training_options["reader_votes"] = target_path
+    if args.split_directory is not None or args.cover_all_training:
+        if args.task != "segmenter" or args.phase != "full" or args.offline:
+            raise ValueError("the study split and full coverage require a full original-crop segmenter experiment")
+        if args.split_directory is not None:
+            cfg["experimental_split_sha256"] = {
+                name: sha256_file(args.split_directory / f"{name}.csv") for name in ("train", "val")
+            }
+            training_options["split_directory"] = args.split_directory
+        if args.cover_all_training:
+            cfg["cover_all_train"] = True
     directory = get_settings().runs_dir / args.run_name
     directory.mkdir(parents=True, exist_ok=True)
     config_path = directory / "experiment.json"
@@ -237,7 +251,7 @@ def main(argv=None):
     config_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     remote = f"gdrive:lungscope/runs/{args.task}/{args.run_name}"
     _rclone_copyto(config_path, f"{remote}/experiment.json")
-    source = record_execution_source(directory, config_path, remote)
+    source = record_execution_source(directory, config_path, remote, args.split_directory)
     train = segmenter.train if args.task == "segmenter" else classifier.train
     started = time.perf_counter()
     result = train(cfg, **training_options)
@@ -256,7 +270,7 @@ def main(argv=None):
             "best_sha256": sha256_file(checkpoint), "elapsed_seconds": time.perf_counter() - started,
         }
     else:
-        report = evaluate_best(args.task, cfg, checkpoint)
+        report = evaluate_best(args.task, cfg, checkpoint, split_directory=args.split_directory)
         report["elapsed_seconds"] = time.perf_counter() - started
         report["last_epoch"] = result["epoch"]
         report["last_step"] = result["steps"]

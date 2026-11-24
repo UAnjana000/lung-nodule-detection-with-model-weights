@@ -30,6 +30,8 @@ def _events(saved, truths, ignores, patient_by_scan, patients):
         elif _within_any(point, ignores[uid]):
             continue
         events.append((index_by_patient[patient_by_scan[uid]], matched is not None, row["score"]))
+    if not events:
+        return np.empty(0, dtype=int), np.empty(0, dtype=bool), np.empty(0, dtype=np.float64)
     patient_indices, is_tp, scores = np.asarray(events).T
     return patient_indices.astype(int), is_tp.astype(bool), scores
 

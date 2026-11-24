@@ -2,21 +2,41 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 
 from lungscope.augment.online import derive_seed, get_train_transforms, transform_plan
 from lungscope.eval.seg_metrics import center_crop, window_unit
 
 
-def nodule_records(split: str, *, offline: bool = False) -> list[dict]:
+def experimental_membership(directory: Path):
+    """Allow transfers from frozen validation while keeping all patient boundaries explicit."""
+    import pandas as pd
+
+    from lungscope.data.splits import load_split
+
+    original = {name: set(load_split(name).patient_id.astype(str)) for name in ("train", "val")}
+    frames = {name: pd.read_csv(directory / f"{name}.csv") for name in ("train", "val")}
+    members = {name: set(frame.patient_id.astype(str)) for name, frame in frames.items()}
+    if (any(len(members[name]) != len(frame) for name, frame in frames.items())
+        or not original["train"] <= members["train"] or not members["val"] <= original["val"]
+        or members["train"] & members["val"]
+        or members["train"] | members["val"] != original["train"] | original["val"]):
+        raise ValueError("experimental nodule split must move whole patients from frozen validation to train")
+    return members
+
+
+def nodule_records(split: str, *, offline: bool = False, split_directory: Path | None = None) -> list[dict]:
     from lungscope.augment import get_augment_config
     from lungscope.augment.offline import read_index
     from lungscope.data.splits import load_split
     from lungscope.preprocess.pipeline import load_nodules, nodule_cache_path
 
-    if split not in {"train", "val"} or (offline and split != "train"):
+    if split not in {"train", "val"} or (offline and (split != "train" or split_directory is not None)):
         raise ValueError("offline nodules are available only to the training split")
-    patients = set(load_split(split)["patient_id"].astype(str))
+    patients = (experimental_membership(split_directory)[split] if split_directory is not None
+                else set(load_split(split)["patient_id"].astype(str)))
     table = load_nodules()
     selected = table[table["patient_id"].astype(str).isin(patients)]
     originals = {}
