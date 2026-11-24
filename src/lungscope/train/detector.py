@@ -821,8 +821,10 @@ def evaluate_split(
     restore_predictions=None,
     corpus=None,
     live_model=None,
+    include_boxes: bool = False,
+    validate_prediction=None,
 ) -> dict:
-    """FROC for one split. Truths are nodules with at least 3 readers; 1–2 readers are ignores."""
+    """Validation FROC with optional voxel boxes in the prediction archive."""
     import nibabel as nib
 
     from lungscope.eval.froc import compute_froc
@@ -848,6 +850,8 @@ def evaluate_split(
             "device": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
         },
     }
+    if include_boxes:
+        identity["prediction_geometry"] = "center_lps_and_voxel_box_v1"
     identity = json.loads(json.dumps(identity))
     evaluation_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     if prediction_dir is not None:
@@ -864,6 +868,9 @@ def evaluate_split(
             saved = dict(previous["predictions_by_scan"])
             if set(saved) - {meta["series_uid"] for _, meta in records}:
                 raise ValueError("prediction checkpoint contains scans outside the verified corpus")
+            if include_boxes and any("box_voxel_xyz" not in row or "box_lps_affine" not in row
+                                     for rows in saved.values() for row in rows):
+                raise ValueError("prediction checkpoint is missing required detector box geometry")
     model = live_model
     if model is not None:
         model.eval()
@@ -901,6 +908,8 @@ def evaluate_split(
             elif readers >= 1:
                 ignores.append(item)
         if uid in saved:
+            if validate_prediction is not None:
+                validate_prediction(uid, saved[uid])
             predictions.extend(saved[uid])
             continue
         if model is None:
@@ -913,7 +922,9 @@ def evaluate_split(
         tensor = prepare_detector_image(scaled, device=device)
         with torch.no_grad():
             detections = model(tensor, use_inferer=True)
-        found = _prediction_centres(detections, np.asarray(image.affine), uid)
+        found = _prediction_centres(detections, np.asarray(image.affine), uid, include_boxes=include_boxes)
+        if validate_prediction is not None:
+            validate_prediction(uid, found)
         saved[uid] = found
         added = True
         predictions.extend(found)
