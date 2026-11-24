@@ -5,10 +5,14 @@ set -euo pipefail
 mode=${1:?usage: colab_step10_reader_study.sh prepare|forest|segmenter [original|expanded] [sha256]}
 cohort=${2:-}
 digest=${3:-}
+individual_digest=${4:-}
 if [[ "$mode" != prepare && "$mode" != forest && "$mode" != segmenter ]]; then
   exit 2
 fi
 if [[ "$mode" != prepare && ( "$cohort" != original && "$cohort" != expanded || ! "$digest" =~ ^[0-9a-f]{64}$ ) ]]; then
+  exit 2
+fi
+if [[ "$mode" == segmenter && ! "$individual_digest" =~ ^[0-9a-f]{64}$ ]]; then
   exit 2
 fi
 
@@ -49,3 +53,14 @@ python -u scripts/nodule_experiment.py segmenter --phase full \
   --updates-per-epoch 2059 --cover-all-training --seed 107 --recipe mix --learning-rate 0.00002 \
   --radial-jitter --near-jitter 3 0.75 --positive-weight 32 --dice-squared \
   --initialize-from "$initial" "$initial_sha" --reader-votes "$targets" "$digest" "${split[@]}"
+
+individual="$LUNGSCOPE_WEIGHTS_STAGING/individual-reader-masks.npz"
+copy_verified "$remote/individual-reader-masks.npz" "$individual" "$individual_digest"
+checkpoint="$LUNGSCOPE_RUNS_DIR/step10-all-readers-$cohort-107-v1/best.pt"
+model_sha=$(sha256sum "$checkpoint" | cut -d' ' -f1)
+python -u scripts/segmenter_reader_forest.py "$individual" "$individual_digest" --cohort "$cohort" \
+  --segmenter "$checkpoint" "$model_sha"
+if [[ "$cohort" == original ]]; then
+  python -u scripts/segmenter_reader_forest.py "$individual" "$individual_digest" --cohort "$cohort" \
+    --segmenter "$initial" "$initial_sha"
+fi

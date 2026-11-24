@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import time
 from pathlib import Path
@@ -65,13 +66,14 @@ def majority_targets(bits, reader_count):
 
 
 def sample_training(records, masks):
-    rng = np.random.default_rng(SEED)
     features, labels = [], []
     ties, positive, negative, crop_count = 0, 0, 0, 0
     for index, row in enumerate(records):
         case = load_nodule_record(row)
         readers = masks[row["uid"]]
         packed = reader_bits(case, readers)
+        uid_seed = int.from_bytes(hashlib.sha256(row["uid"].encode()).digest()[:8], "little")
+        rng = np.random.default_rng([SEED, uid_seed])
         for offset in ((0, 0, 0), tuple(int(v) for v in rng.integers(-4, 5, size=3))):
             cube = centre_slices(case["image"].shape, INPUT_SIZE, offset)
             image = case["image"][cube]
